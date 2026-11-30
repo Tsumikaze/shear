@@ -1,7 +1,7 @@
 # Shear
 
 [![build](https://github.com/Tsumikaze/shear/actions/workflows/build.yml/badge.svg)](https://github.com/Tsumikaze/shear/actions/workflows/build.yml)
-[![release](https://img.shields.io/github/v/release/Tsumikaze/shear)](https://github.com/Tsumikaze/shear/releases/latest)
+[![release](https://img.shields.io/github/v/release/Tsumikaze/shear?label=release&cacheSeconds=3600)](https://github.com/Tsumikaze/shear/releases/latest)
 
 **Download:** [latest release](https://github.com/Tsumikaze/shear/releases/latest) ·
 **Status & roadmap:** [docs/ROADMAP.md](docs/ROADMAP.md) ·
