@@ -834,39 +834,52 @@ impl App {
                     }
                 });
                 divider(ui);
-                setting_row(ui, "Frame blending", "Blends the screen between two clip frames into each frame: smooth motion blur", |ui| {
-                    changed |= toggle(ui, &mut self.cfg.frame_blend).changed();
-                });
-                if self.cfg.frame_blend {
-                    divider(ui);
+                {
                     let fps = self.cfg.fps;
-                    setting_row(ui, "Blend from", "Every refresh, or a fixed rate the screen is sampled at", |ui| {
-                        let mut opts: Vec<(u32, String)> = [4, 2].iter().map(|&m| (fps * m, format!("{} fps", fps * m))).collect();
-                        opts.push((0, "Every refresh".into()));
-                        changed |= chips(ui, &mut self.cfg.blend_fps, &opts);
-                    });
-                    divider(ui);
-                    setting_row(ui, "Custom blend rate", "Looks at the screen this often: drag, or click and type", |ui| {
-                        let mut v = if self.cfg.blend_fps == 0 { fps * 4 } else { self.cfg.blend_fps };
-                        let r = ui.add(egui::DragValue::new(&mut v).range(fps..=2000).speed(2.0).suffix(" fps"));
-                        if r.changed() {
-                            self.cfg.blend_fps = v;
-                        }
-                        if r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus()) {
+                    let looks = ((self.cfg.blend_fps as f64 / fps as f64).round() as u32).max(1);
+                    let desc = match (self.cfg.frame_blend, self.cfg.blend_fps) {
+                        (false, _) => format!("Off: each of the {fps} frames is the newest screen picture"),
+                        (true, 0) => format!("Every screen refresh, blended down to {fps}. Changes take effect at once"),
+                        (true, _) => format!("Captured at {} fps, blended down to {fps}. Changes take effect at once", fps * looks),
+                    };
+                    let info = "Blends the screen between two clip frames into each frame, like a camera shutter: smooth motion blur instead of skipped frames.\n\n\
+                        Every refresh: each screen refresh is used, weighted by how long it was shown. Best when your monitor runs faster than the clip (e.g. 240 Hz into 60 fps).\n\n\
+                        From N fps: the screen is sampled N times a second, evenly spread over each frame, and the samples are averaged.";
+                    setting_row_info(ui, "Frame blending", Some(info), &desc, |ui| {
+                        let label = |v: u32| if v == 0 { "Every refresh".to_string() } else { format!("From {v} fps") };
+                        let mut pick = self.cfg.blend_fps;
+                        ui.add_enabled_ui(self.cfg.frame_blend, |ui| {
+                            egui::ComboBox::from_id_salt("blend_fps").selected_text(label(if pick == 0 { 0 } else { fps * looks })).width(150.0).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut pick, 0, label(0));
+                                for m in [2, 3, 4, 6, 8] {
+                                    let v = fps * m;
+                                    if v <= 2000 {
+                                        ui.selectable_value(&mut pick, v, label(v));
+                                    }
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Custom").color(TEXT_DIM));
+                                    // Committed when the drag or typing ends, so the
+                                    // capture doesn't restart on every step.
+                                    let id = egui::Id::new("blend_custom");
+                                    let mut v = ui.data(|d| d.get_temp::<u32>(id)).unwrap_or(if pick == 0 { fps * 4 } else { pick });
+                                    let r = ui.add(egui::DragValue::new(&mut v).range(fps..=2000).speed(2.0).suffix(" fps"));
+                                    ui.data_mut(|d| d.insert_temp(id, v));
+                                    if r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus()) {
+                                        pick = v;
+                                        ui.data_mut(|d| d.remove::<u32>(id));
+                                    }
+                                });
+                            });
+                        });
+                        if pick != self.cfg.blend_fps {
+                            self.cfg.blend_fps = pick;
                             changed = true;
                         }
+                        ui.add_space(10.0);
+                        changed |= toggle(ui, &mut self.cfg.frame_blend).changed();
                     });
-                    ui.add_space(2.0);
-                    let note = if self.cfg.blend_fps == 0 {
-                        "Every screen refresh between two frames is blended in, weighted by how long it was shown. Best when your monitor runs faster than the clip (e.g. 144 or 240 Hz).".to_string()
-                    } else {
-                        let looks = ((self.cfg.blend_fps as f64 / fps as f64).round() as u32).max(1);
-                        format!(
-                            "Looks at the screen {looks} times per frame ({} fps), evenly spread, and averages them. Looking faster than your monitor refreshes repeats pictures, which still blends smoothly.",
-                            fps * looks
-                        )
-                    };
-                    ui.label(RichText::new(note).size(12.0).color(TEXT_FAINT));
                 }
                 divider(ui);
                 setting_row(ui, "Codec", "AV1 / HEVC: ~35% smaller, some apps can't play them", |ui| {

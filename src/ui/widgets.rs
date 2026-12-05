@@ -83,6 +83,11 @@ pub fn button(ui: &mut Ui, text: &str) -> Response {
 /// A settings row: title + description on the left, control on the right.
 /// Uses fixed rectangles so a wide control can never stretch the page.
 pub fn setting_row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
+    setting_row_info(ui, title, None, desc, control)
+}
+
+/// `setting_row` with a small (i) after the title that explains more on hover.
+pub fn setting_row_info(ui: &mut Ui, title: &str, info: Option<&str>, desc: &str, control: impl FnOnce(&mut Ui)) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::hover());
     let split = (width * 0.42).clamp(180.0, 320.0);
@@ -91,12 +96,35 @@ pub fn setting_row(ui: &mut Ui, title: &str, desc: &str, control: impl FnOnce(&m
 
     let mut l = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)));
     l.add_space(if desc.is_empty() { 16.0 } else { 7.0 });
-    l.label(RichText::new(title).size(14.0).color(TEXT));
+    match info {
+        None => {
+            l.label(RichText::new(title).size(14.0).color(TEXT));
+        }
+        Some(info) => {
+            l.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                ui.label(RichText::new(title).size(14.0).color(TEXT));
+                info_icon(ui).on_hover_text(info);
+            });
+        }
+    }
     if !desc.is_empty() {
         l.add(egui::Label::new(RichText::new(desc).size(12.0).color(TEXT_FAINT)).truncate());
     }
     let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)));
     control(&mut r);
+}
+
+/// A small circled "i", painted (no font glyph needed).
+pub fn info_icon(ui: &mut Ui) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(13.0, 13.0), Sense::hover());
+    let p = ui.painter();
+    let c = rect.center() + Vec2::new(0.0, 1.0);
+    let color = if resp.hovered() { TEXT_DIM } else { TEXT_FAINT };
+    p.circle_stroke(c, 5.8, Stroke::new(1.1_f32, color));
+    p.circle_filled(c + Vec2::new(0.0, -2.6), 0.9, color);
+    p.line_segment([c + Vec2::new(0.0, -0.8), c + Vec2::new(0.0, 3.0)], Stroke::new(1.3_f32, color));
+    resp
 }
 
 /// Card container used for setting groups and clip rows.

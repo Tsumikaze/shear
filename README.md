@@ -59,7 +59,7 @@ notifications on. Hover the tray icon to see the recorder's state.
 - **Monitor**: which screen to record
 - **Resolution**: Native, 1440p, 1080p, 720p (downscaling happens on the GPU)
 - **Frame rate**: 30, 60, 120, 144, 240, or any custom rate from 15 to 240
-- **Frame blending** (on by default): on a monitor faster than the clip (e.g. 240 Hz into 60 fps), every refresh is blended into the clip's frames for smooth motion blur. *Blend from* sets how often the screen is sampled: every refresh, or a fixed rate you choose (e.g. 240 fps = four samples per 60 fps frame)
+- **Frame blending** (on by default): on a monitor faster than the clip (e.g. 240 Hz into 60 fps), every refresh is blended into the clip's frames for smooth motion blur. Next to its switch, a dropdown sets how often the screen is sampled: every refresh, or a fixed rate (e.g. *From 240 fps* = four samples per 60 fps frame, or any custom rate)
 - **Codec**: H.264 (plays everywhere), HEVC or AV1 (about 35 % smaller; needs a GPU that encodes them, else H.264 is used)
 - **Quality**: Low / Medium / High / Ultra. The page shows the bitrate and how much RAM the buffer uses.
 - **Audio**: system audio and/or microphone. With both on, clips get the mix plus separate *Game* and *Microphone* tracks. Pick which mic, set its volume, and watch the live level meter to check it works

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.1
+
+- **Frame blending is one row now** (Settings → Video): an on/off switch next to a
+  dropdown with *Every refresh*, *From 120 / 180 / 240 / 360 / 480 fps* (multiples of
+  your frame rate) and a custom rate. The line underneath says what it does, e.g.
+  "Captured at 240 fps, blended down to 60". Hover the (i) for the details.
+
 ## 0.8.0
 
 - **Better picture quality:**
