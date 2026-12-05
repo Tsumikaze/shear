@@ -8,20 +8,21 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 
 | | |
 | --- | --- |
-| Latest release | **v0.6.0** (2026-11-28) |
+| Latest release | **v0.7.0** (2026-12-05) |
 | Builds | Every push is built and tested on Windows by GitHub Actions ([build](https://github.com/Tsumikaze/shear/actions/workflows/build.yml)); a new version number publishes a release automatically |
 | Tested on real Windows | **In review.** The main features are confirmed working with v0.3.2 on the developer's PC (i7-12700K, RX 9070 XT, Windows 10); the less critical checks are still open in [#1](https://github.com/Tsumikaze/shear/issues/1) |
 
 ### How it has been verified so far
 Development happens in a Linux cloud environment, cross-compiling for Windows:
 - **Compiles** for Windows (MinGW locally, MSVC in CI) with no warnings.
-- **Unit tests:** replay buffer trimming/extension, game-folder matching, clip-name recognition.
+- **Unit tests:** replay buffer trimming/extension (including extending past the buffer length), game-folder matching, clip-name recognition.
 - **MP4 output and trimming:** real H.264, HEVC and AV1 streams (+ AAC) generated with
   ffmpeg were pushed through the same code. Results were checked with ffprobe (duration,
   A/V start times) and decoded with ffmpeg with zero errors, including clips with
   B-frames. The HEVC/AV1 config boxes are byte-identical to ffmpeg's. Trimming was tested
   on Shear's own H.264/HEVC/AV1 clips and on ffmpeg-made files, then re-trimmed and
-  trimmed in place.
+  trimmed in place. Clips with three audio tracks (mix, game, mic) were checked the same
+  way, including the track names and which track plays by default, before and after trimming.
 - **Updates:** the release reader and SHA-256 were checked against GitHub's live answer
   and the real v0.4.2 download (checksum matches GitHub's digest).
 - **Auto-cleanup:** checked on a mock folder (age limit, size limit, favourites,
@@ -34,6 +35,12 @@ tracked in [#1](https://github.com/Tsumikaze/shear/issues/1), which stays open u
 the owner has gone through them.
 
 ## Done
+
+### v0.7.0
+- [x] Clicking a clip opens the editor and plays it; full-resolution editor playback
+- [x] Separate *Game* and *Microphone* audio tracks next to the mix, with waveform lines in the editor
+- [x] Frame blending (high-Hz monitor → clip frame rate) on the GPU
+- [x] Less RAM: no permanent 10 s extension reserve, reused encoder output buffer, RAM shown in the sidebar
 
 ### v0.6.0
 - [x] Renamed ezclip → Shear, new scissors logo/icon, automatic migration of existing installs
@@ -82,14 +89,15 @@ the owner has gone through them.
 Nothing scheduled. Pick from the ideas below, or open an issue.
 
 ## Ideas not scheduled
-- Separate audio tracks (game / mic) and volume sliders
+- Per-track volume / mute in the editor (export with the mic quieter)
 - Draw the mouse cursor into clips
 - "Only record while a game is running" option
 - Second hotkey for a longer clip
 
 ## Known limitations
 - The mouse cursor isn't drawn into clips.
-- The microphone is mixed into the same track as system audio.
+- Frame blending is new and not yet checked on real hardware. If its shaders can't be
+  compiled on a PC, Shear logs it and records without blending.
 - HDR desktops may look washed out.
 - AV1/HEVC clips need Microsoft's video extensions for Windows' own players and for
   Shear's previews (thumbnails, hover, trim preview and playback). Trimming itself works

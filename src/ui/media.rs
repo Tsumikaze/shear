@@ -90,7 +90,7 @@ impl FrameGrabber {
                     if open.as_ref().map(|(p, _)| p != &req.path).unwrap_or(true) {
                         open = Reader::open(&req.path).ok().map(|r| (req.path.clone(), r));
                     }
-                    let image = open.as_mut().and_then(|(_, r)| r.grab(req.seconds, req.exact, 960).ok());
+                    let image = open.as_mut().and_then(|(_, r)| r.grab(req.seconds, req.exact, 3840).ok());
                     if worker_tx.send(Frame { id: req.id, image }).is_err() {
                         break;
                     }

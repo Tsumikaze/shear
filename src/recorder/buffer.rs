@@ -35,7 +35,9 @@ pub struct Packet {
 #[derive(Default)]
 struct Inner {
     video: VecDeque<Packet>,
-    audio: VecDeque<Packet>,
+    /// AAC packets per audio track: 0 = what you heard (mix), and when both
+    /// sources are on, 1 = game/system audio and 2 = microphone.
+    audio: Vec<VecDeque<Packet>>,
     codec: VideoCodec,
     /// Latest parameter sets seen in the stream, by NAL/OBU type.
     params: BTreeMap<u8, Vec<u8>>,
@@ -45,9 +47,11 @@ struct Inner {
     keep: i64,
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub video: Vec<Packet>,
-    pub audio: Vec<Packet>,
+    /// One list per audio track (see `Inner::audio`).
+    pub audio: Vec<Vec<Packet>>,
     pub codec: VideoCodec,
     /// H.264: [SPS, PPS] · HEVC: [VPS, SPS, PPS] · AV1: [sequence header OBU]
     pub params: Vec<Vec<u8>>,
@@ -117,6 +121,12 @@ impl ClipBuffer {
         g.audio.clear();
     }
 
+    /// Forget audio tracks (the audio thread is about to start with a new layout).
+    pub fn set_audio_tracks(&self, n: usize) {
+        let mut g = self.0.lock().unwrap();
+        g.audio = (0..n).map(|_| VecDeque::new()).collect();
+    }
+
     pub fn clear_video(&self) {
         self.0.lock().unwrap().video.clear();
     }
@@ -148,18 +158,25 @@ impl ClipBuffer {
             }
         }
         let audio_limit = g.video.front().map(|p| p.pts - TICKS).unwrap_or(limit);
-        while g.audio.front().is_some_and(|a| a.pts < audio_limit) {
-            g.audio.pop_front();
+        for track in g.audio.iter_mut() {
+            while track.front().is_some_and(|a| a.pts < audio_limit) {
+                track.pop_front();
+            }
         }
     }
 
-    pub fn push_audio(&self, pts: i64, data: Vec<u8>) {
+    pub fn push_audio(&self, track: usize, pts: i64, data: Vec<u8>) {
         let mut g = self.0.lock().unwrap();
-        g.audio.push_back(Packet { pts, key: true, data: data.into() });
-        if g.video.is_empty() {
-            let limit = pts - g.keep;
-            while g.audio.front().is_some_and(|a| a.pts < limit) {
-                g.audio.pop_front();
+        if g.audio.len() <= track {
+            g.audio.resize_with(track + 1, VecDeque::new);
+        }
+        let keep = g.keep;
+        let no_video = g.video.is_empty();
+        let t = &mut g.audio[track];
+        t.push_back(Packet { pts, key: true, data: data.into() });
+        if no_video {
+            while t.front().is_some_and(|a| a.pts < pts - keep) {
+                t.pop_front();
             }
         }
     }
@@ -167,7 +184,7 @@ impl ClipBuffer {
     /// Bytes currently held (for the UI / logs).
     pub fn memory_bytes(&self) -> usize {
         let g = self.0.lock().unwrap();
-        g.video.iter().chain(g.audio.iter()).map(|p| p.data.len()).sum()
+        g.video.iter().chain(g.audio.iter().flatten()).map(|p| p.data.len()).sum()
     }
 
     /// Copy out (cheaply — packets are reference counted) the last `secs` seconds.
@@ -195,8 +212,35 @@ impl ClipBuffer {
             .unwrap_or(0);
         let video: Vec<Packet> = g.video.iter().skip(start).cloned().collect();
         let t0 = video.first()?.pts;
-        let audio = g.audio.iter().filter(|a| a.pts >= t0).cloned().collect();
+        let audio = g.audio.iter().map(|t| t.iter().filter(|a| a.pts >= t0).cloned().collect()).collect();
         Some(Snapshot { video, audio, codec: g.codec, params, width: g.width, height: g.height, fps: g.fps })
+    }
+
+    /// `old` (an earlier snapshot) continued with everything recorded since.
+    /// The buffer itself only keeps one clip length, so a double press can
+    /// make a clip longer than that without the buffer holding extra seconds
+    /// all the time. `None` if the stream doesn't continue seamlessly (the
+    /// capture restarted, or the frames right after `old` were already dropped).
+    pub fn extend(&self, old: &Snapshot) -> Option<Snapshot> {
+        let g = self.0.lock().unwrap();
+        let last = old.video.last()?.pts;
+        if g.codec != old.codec || g.width != old.width || g.height != old.height || g.audio.len() != old.audio.len() {
+            return None;
+        }
+        // The frame right after `old` must still be here.
+        if g.video.front()?.pts > last || g.video.back()?.pts < last {
+            return None;
+        }
+        let mut snap = old.clone();
+        snap.video.extend(g.video.iter().filter(|p| p.pts > last).cloned());
+        for (have, buffered) in snap.audio.iter_mut().zip(&g.audio) {
+            let after = have.last().map(|a| a.pts).unwrap_or(old.video[0].pts - 1);
+            if have.last().is_some() && buffered.front().is_some_and(|a| a.pts > after) {
+                return None; // a gap would shift the audio
+            }
+            have.extend(buffered.iter().filter(|a| a.pts > after).cloned());
+        }
+        Some(snap)
     }
 }
 
@@ -332,6 +376,54 @@ mod tests {
         // Extending from an earlier start returns the longer range.
         let e = b.snapshot_from(s.video[0].pts - 1).unwrap();
         assert!(e.video[0].pts < s.video[0].pts && e.video.len() > s.video.len());
+    }
+
+    fn h264_frame(i: i64) -> Vec<u8> {
+        let mut d = Vec::new();
+        if i % 10 == 0 {
+            d.extend_from_slice(&[0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, 0]);
+        } else {
+            d.extend_from_slice(&[0, 0, 0, 1, 0x41, 0]);
+        }
+        d
+    }
+
+    #[test]
+    fn extends_past_the_buffer_length() {
+        let b = ClipBuffer::default();
+        b.set_video_format(64, 64, 10, VideoCodec::H264);
+        b.set_keep_seconds(3); // keeps 5 s
+        b.set_audio_tracks(3);
+        let push = |from: i64, to: i64| {
+            for i in from..to {
+                b.push_video(i * TICKS / 10, h264_frame(i), false);
+                for t in 0..3 {
+                    b.push_audio(t, i * TICKS / 10, vec![t as u8]);
+                }
+            }
+        };
+        push(0, 100);
+        let first = b.snapshot(3).unwrap();
+        assert_eq!(first.audio.len(), 3);
+        // 4 s later the start of `first` has left the buffer...
+        push(100, 140);
+        assert!(b.snapshot_from(first.video[0].pts).unwrap().video[0].pts > first.video[0].pts);
+        // ...but extending keeps it, with no frame missing or repeated.
+        let e = b.extend(&first).unwrap();
+        assert_eq!(e.video[0].pts, first.video[0].pts);
+        assert!(e.video.windows(2).all(|w| w[1].pts - w[0].pts == TICKS / 10));
+        assert_eq!(e.video.last().unwrap().pts, 139 * TICKS / 10);
+        for t in &e.audio {
+            assert!(t.windows(2).all(|w| w[1].pts - w[0].pts == TICKS / 10));
+            assert_eq!(t.last().unwrap().pts, 139 * TICKS / 10);
+        }
+        // Too late: the frames right after `first` are gone.
+        push(140, 200);
+        assert!(b.extend(&first).is_none());
+        // A restarted capture doesn't continue the old clip.
+        b.clear();
+        push(0, 30);
+        assert!(b.extend(&e).is_none());
     }
 
     #[test]

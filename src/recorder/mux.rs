@@ -288,17 +288,26 @@ pub fn write_mp4(path: &Path, snap: &Snapshot) -> Result<f64> {
     let frame = (VIDEO_TS as i64 / snap.fps.max(1) as i64).max(1);
 
     let mut video = Track { sync: Some(Vec::new()), ..Default::default() };
-    let mut audio = Track::default();
-    let (mut vi, mut ai) = (0usize, 0usize);
-    let (n_v, n_a) = (snap.video.len(), snap.audio.len());
-    // Interleave the two tracks by time so players can stream the file.
-    while vi < n_v || ai < n_a {
+    // Audio tracks that have packets: (index into snap.audio, track, next packet).
+    let mut audio: Vec<(usize, Track, usize)> =
+        snap.audio.iter().enumerate().filter(|(_, a)| !a.is_empty()).map(|(i, _)| (i, Track::default(), 0)).collect();
+    let mut vi = 0usize;
+    let a_time = |ai: usize| t0 + (ai as i64 * AAC_FRAME * TICKS) / AUDIO_RATE as i64;
+    // Interleave the tracks by time so players can stream the file.
+    loop {
         let v_time = snap.video.get(vi).map(|p| p.pts);
-        let a_time = snap.audio.get(ai).map(|_| t0 + (ai as i64 * AAC_FRAME * TICKS) / AUDIO_RATE as i64);
-        let take_video = match (v_time, a_time) {
-            (Some(v), Some(a)) => v <= a,
+        // The audio track whose next packet is earliest.
+        let next_audio = audio
+            .iter()
+            .enumerate()
+            .filter(|(_, (src, _, ai))| *ai < snap.audio[*src].len())
+            .min_by_key(|(_, (_, _, ai))| a_time(*ai))
+            .map(|(k, (_, _, ai))| (k, a_time(*ai)));
+        let take_video = match (v_time, next_audio) {
+            (Some(v), Some((_, a))) => v <= a,
             (Some(_), None) => true,
-            _ => false,
+            (None, Some(_)) => false,
+            (None, None) => break,
         };
         if take_video {
             let p = &snap.video[vi];
@@ -313,22 +322,36 @@ pub fn write_mp4(path: &Path, snap: &Snapshot) -> Result<f64> {
             pos += data.len() as u64;
             vi += 1;
         } else {
-            let p = &snap.audio[ai];
+            let (src, track, ai) = &mut audio[next_audio.unwrap().0];
+            let p = &snap.audio[*src][*ai];
             io(f.write_all(&p.data))?;
-            audio.push(pos, p.data.len() as u32, AAC_FRAME as u32);
+            track.push(pos, p.data.len() as u32, AAC_FRAME as u32);
             pos += p.data.len() as u64;
-            ai += 1;
+            *ai += 1;
         }
     }
 
     let v_ms = (video.duration() * 1000 / VIDEO_TS as u64) as u32;
-    let a_ms = (audio.duration() * 1000 / AUDIO_RATE as u64) as u32;
-    let has_audio = !audio.sizes.is_empty();
+    let a_ms = audio.iter().map(|(_, t, _)| (t.duration() * 1000 / AUDIO_RATE as u64) as u32).max().unwrap_or(0);
     let video_kind = TrackKind::Video { width: snap.width, height: snap.height };
     let video_stsd = stsd(visual_entry(fourcc, snap.width, snap.height, config));
-    let mut moov = vec![mvhd(v_ms.max(a_ms), if has_audio { 3 } else { 2 }), video.trak(1, VIDEO_TS, v_ms, video_kind, video_stsd, 0x55C4)];
-    if has_audio {
-        moov.push(audio.trak(2, AUDIO_RATE, a_ms, TrackKind::Audio, stsd(mp4a_entry()), 0x55C4));
+    let mut moov = vec![
+        mvhd(v_ms.max(a_ms), 2 + audio.len() as u32),
+        video.trak(1, VIDEO_TS, v_ms, video_kind, video_stsd, 0x55C4),
+    ];
+    let separate = snap.audio.len() > 1;
+    for (n, (src, track, _)) in audio.iter().enumerate() {
+        // Track 0 is what you heard; with separate tracks, players play only
+        // that one by default (same alternate group, the others disabled).
+        let name = match (separate, *src) {
+            (false, _) => "Audio",
+            (true, 0) => "Game + Microphone",
+            (true, 1) => "Game",
+            (true, _) => "Microphone",
+        };
+        let kind = TrackKind::Audio { enabled: *src == 0, group: 1, name: name.into() };
+        let ms = (track.duration() * 1000 / AUDIO_RATE as u64) as u32;
+        moov.push(track.trak(2 + n as u32, AUDIO_RATE, ms, kind, stsd(mp4a_entry()), 0x55C4));
     }
     io(f.write_all(&bx(b"moov", &cat(&moov))))?;
 

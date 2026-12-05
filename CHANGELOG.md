@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.0
+
+- **Clicking a clip opens it in Shear's editor** and starts playing it, instead of
+  opening Windows' video player. The editor is where you play, trim and save. The
+  external player is still in the clip's menu (**···** → *Open in video player*).
+- **Sharper editor:** clips play and preview at their full resolution (up to 4K), and
+  downscaling to the window is smooth.
+- **Separate microphone track.** With both system audio and the mic on, a clip now has
+  three audio tracks:
+  - *Game + Microphone*: what you heard. This is what Discord and other players play.
+  - *Game* and *Microphone*, kept apart, so you can tell them apart in the editor or
+    pick one in an editing program.
+  Trimming keeps all of them.
+- **Waveforms in the editor:** each audio track (game, microphone) gets its own
+  waveform line under the timeline. It shows peaks and loudness, and the part outside
+  your selection is dimmed.
+- **Frame blending** (Settings → Video, on by default): every screen refresh between
+  two clip frames is blended into that frame, weighted by how long it was on screen. A
+  144 or 240 Hz game recorded at 60 fps gets smooth, natural motion blur instead of
+  dropped frames. It runs on the GPU, in linear light. It changes nothing when the
+  monitor runs at the clip's frame rate.
+- **Less RAM:**
+  - The buffer no longer keeps 10 extra seconds all the time just in case you
+    double-press. A double press still makes the last clip longer, up to 10 s later.
+  - The encoder reuses one output buffer instead of allocating a frame-sized one for
+    every frame.
+  - The sidebar shows how much RAM the buffer uses.
+
 ## 0.6.0
 
 - **ezclip is now Shear**, with a new logo: an open pair of scissors. The app icon is

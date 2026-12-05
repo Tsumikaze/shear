@@ -1,6 +1,7 @@
 //! The background recorder: a hidden window that owns the tray icon and the
 //! global hotkey, and runs the capture pipeline (video + audio threads).
 mod audio;
+mod blend;
 mod buffer;
 mod encoder;
 mod game;
@@ -86,6 +87,11 @@ impl StatusSink {
             s.error = e.into();
         });
     }
+    pub fn buffer_mb(&self, mb: u32) {
+        if self.0.lock().unwrap().buffer_mb != mb {
+            self.update(|s| s.buffer_mb = mb);
+        }
+    }
     pub fn audio(&self, detail: &str) {
         self.update(|s| s.audio = detail.into());
     }
@@ -114,11 +120,11 @@ impl Pipeline {
         let stop = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
         buf.clear();
-        buf.set_keep_seconds(cfg.clip_seconds + EXTEND_SECS);
+        buf.set_keep_seconds(cfg.clip_seconds);
         let mut threads = Vec::new();
         {
             let (stop, buf, status) = (stop.clone(), buf.clone(), status.clone());
-            let p = video::VideoParams { monitor: cfg.monitor, fps: cfg.fps, resolution: cfg.resolution, quality: cfg.quality, codec: cfg.codec };
+            let p = video::VideoParams { monitor: cfg.monitor, fps: cfg.fps, resolution: cfg.resolution, quality: cfg.quality, codec: cfg.codec, frame_blend: cfg.frame_blend };
             threads.push(
                 std::thread::Builder::new()
                     .name("video".into())
@@ -177,9 +183,12 @@ struct State {
     last_save: Option<LastSave>,
 }
 
+/// The last clip, kept for 10 s so a second press can make it longer. Holding
+/// its packets here (they're shared with the buffer, so this is nearly free)
+/// lets the buffer keep only one clip length instead of 10 s extra.
 struct LastSave {
     at: Instant,
-    start_pts: i64,
+    snap: Snapshot,
     path: PathBuf,
 }
 
@@ -494,9 +503,11 @@ fn save_clip(s: &mut State) {
     // Pressed again shortly after a save: make that clip longer instead.
     if let Some(last) = &mut s.last_save {
         if now.duration_since(last.at) < std::time::Duration::from_secs(EXTEND_SECS as u64) {
-            if let Some(snap) = s.buf.snapshot_from(last.start_pts) {
+            if let Some(snap) = s.buf.extend(&last.snap) {
                 last.at = now;
+                last.snap = snap.clone();
                 let _ = s.saver.send(Job::Save(SaveJob { snap, path: last.path.clone(), extended: true }));
+                arm_forget_timer(s);
                 return;
             }
         }
@@ -507,9 +518,19 @@ fn save_clip(s: &mut State) {
         return;
     };
     let path = game::clip_path(&s.cfg);
-    s.last_save = Some(LastSave { at: now, start_pts: snap.video[0].pts, path: path.clone() });
+    s.last_save = Some(LastSave { at: now, snap: snap.clone(), path: path.clone() });
     let _ = s.saver.send(Job::Save(SaveJob { snap, path, extended: false }));
+    arm_forget_timer(s);
     let _ = s.saver.send(Job::Cleanup(Box::new(s.cfg.clone())));
+}
+
+const FORGET_TIMER: usize = 7;
+
+/// Release the last clip's packets once a second press can no longer extend it.
+fn arm_forget_timer(s: &State) {
+    unsafe {
+        SetTimer(s.hwnd, FORGET_TIMER, EXTEND_SECS * 1000 + 500, None);
+    }
 }
 
 fn on_saved(s: &State) {
@@ -543,7 +564,7 @@ fn reload(s: &mut State) {
     let new = Config::load();
     let restart = new.capture_key() != s.cfg.capture_key();
     let hotkey_changed = new.hotkey != s.cfg.hotkey;
-    s.buf.set_keep_seconds(new.clip_seconds + EXTEND_SECS);
+    s.buf.set_keep_seconds(new.clip_seconds);
     if let Some(p) = &s.pipeline {
         p.mic_gain.store(new.mic_volume, Ordering::Relaxed);
     }
@@ -618,6 +639,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SHEAR_SAVE => {
             with_state(save_clip);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == FORGET_TIMER => {
+            let _ = KillTimer(hwnd, FORGET_TIMER);
+            with_state(|s| {
+                if s.last_save.as_ref().is_some_and(|l| l.at.elapsed().as_secs() >= EXTEND_SECS as u64) {
+                    s.last_save = None;
+                }
+            });
             LRESULT(0)
         }
         WM_SHEAR_QUIT => {

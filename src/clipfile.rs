@@ -134,7 +134,9 @@ fn parse_moov(moov: &[u8]) -> Option<QuickInfo> {
 #[derive(PartialEq)]
 enum Kind {
     Video { width: u32, height: u32 },
-    Audio,
+    /// Flags kept as they were, so a trimmed clip still plays the same track
+    /// by default and the editor still knows which line is the microphone.
+    Audio { enabled: bool, group: u16, name: String },
     Other,
 }
 
@@ -209,6 +211,33 @@ fn read_moov(f: &mut File) -> Result<Vec<u8>> {
     Err("not a complete MP4 file (no index found; was it still being recorded?)".into())
 }
 
+/// The `hdlr` name of a track ("Microphone", "SoundHandler", ...).
+fn track_name(mdia: &[u8]) -> String {
+    let name = child(mdia, b"hdlr").and_then(|h| h.get(24..)).unwrap_or_default();
+    // Some writers (QuickTime) prefix the name with its length.
+    let name = match name.first() {
+        Some(&n) if n as usize == name.len() - 1 && n > 0 => &name[1..],
+        _ => name,
+    };
+    String::from_utf8_lossy(name).trim_end_matches('\0').trim().to_string()
+}
+
+/// Audio tracks of a clip, in file order: name and whether players use it by
+/// default. Shear's clips with separate tracks have "Game + Microphone"
+/// (enabled), "Game" and "Microphone".
+pub fn audio_tracks(path: &Path) -> Option<Vec<(String, bool)>> {
+    let tracks = read_tracks(&mut File::open(path).ok()?).ok()?;
+    Some(
+        tracks
+            .into_iter()
+            .filter_map(|t| match t.kind {
+                Kind::Audio { enabled, name, .. } => Some((name, enabled)),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 fn parse_track(trak: &[u8]) -> Option<SrcTrack> {
     let mdia = child(trak, b"mdia")?;
     let mdhd = child(mdia, b"mdhd")?;
@@ -224,7 +253,13 @@ fn parse_track(trak: &[u8]) -> Option<SrcTrack> {
             let n = tkhd.len();
             Kind::Video { width: be32(tkhd, n - 8)? >> 16, height: be32(tkhd, n - 4)? >> 16 }
         }
-        b"soun" => Kind::Audio,
+        b"soun" => {
+            let tkhd = child(trak, b"tkhd")?;
+            let enabled = tkhd.get(3).is_some_and(|f| f & 1 != 0);
+            let group_at = if tkhd.first() == Some(&1) { 46 } else { 34 };
+            let group = tkhd.get(group_at..group_at + 2).map(|b| u16::from_be_bytes([b[0], b[1]])).unwrap_or(0);
+            Kind::Audio { enabled, group, name: track_name(mdia) }
+        }
         _ => Kind::Other,
     };
     let stbl = child(child(mdia, b"minf")?, b"stbl")?;
@@ -345,7 +380,7 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64) -> Result<f64> {
 
     // Keep the video track and every audio track, each cut to the same window.
     let kept: Vec<(&SrcTrack, std::ops::Range<usize>)> = std::iter::once((v, first..last_excl))
-        .chain(tracks.iter().filter(|t| t.kind == Kind::Audio).map(|t| {
+        .chain(tracks.iter().filter(|t| matches!(t.kind, Kind::Audio { .. })).map(|t| {
             let a0 = (0..t.dts.len()).find(|&i| t.secs(t.dts[i]) >= base_sec - 1e-6).unwrap_or(t.dts.len());
             let a1 = (0..t.dts.len()).find(|&i| t.secs(t.dts[i]) >= end_sec - 1e-6).unwrap_or(t.dts.len());
             (t, a0..a1.max(a0))
@@ -396,9 +431,10 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64) -> Result<f64> {
         let movie_ms = kept.iter().zip(&out).map(|((t, _), o)| ms(t, o)).max().unwrap_or(0);
         let mut moov = vec![mvhd(movie_ms, kept.len() as u32 + 1)];
         for (n, ((t, _), o)) in kept.iter().zip(&out).enumerate() {
-            let kind = match t.kind {
-                Kind::Video { width, height } => TrackKind::Video { width, height },
-                _ => TrackKind::Audio,
+            let kind = match &t.kind {
+                Kind::Video { width, height } => TrackKind::Video { width: *width, height: *height },
+                Kind::Audio { enabled, group, name } => TrackKind::Audio { enabled: *enabled, group: *group, name: name.clone() },
+                Kind::Other => unreachable!("only video and audio tracks are kept"),
             };
             moov.push(o.trak(n as u32 + 1, t.timescale, ms(t, o), kind, t.stsd.clone(), t.language));
         }

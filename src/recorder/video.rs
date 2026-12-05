@@ -4,6 +4,7 @@
 //! NV12 (and optionally scaled) by the D3D11 video processor — the same fixed
 //! function block used for video playback — and handed to the encoder as a
 //! texture. The CPU only paces frames and moves small encoded packets around.
+use super::blend::Blender;
 use super::buffer::{ClipBuffer, VideoCodec, TICKS};
 use super::encoder::{texture_sample, memory_sample, EncoderEvent, VideoEncoder, VideoSettings};
 use super::StatusSink;
@@ -26,6 +27,7 @@ pub struct VideoParams {
     pub resolution: Resolution,
     pub quality: Quality,
     pub codec: crate::config::Codec,
+    pub frame_blend: bool,
 }
 
 const POOL: usize = 8;
@@ -82,6 +84,9 @@ struct Converter {
     staging: Option<ID3D11Texture2D>,
     out_w: u32,
     out_h: u32,
+    /// Frame blending (None when off or unavailable), and the video
+    /// processor's view of its output.
+    blend: Option<(Blender, ID3D11VideoProcessorInputView)>,
 }
 
 fn tex_desc(w: u32, h: u32, format: DXGI_FORMAT, bind: D3D11_BIND_FLAG) -> D3D11_TEXTURE2D_DESC {
@@ -100,7 +105,8 @@ fn tex_desc(w: u32, h: u32, format: DXGI_FORMAT, bind: D3D11_BIND_FLAG) -> D3D11
 }
 
 impl Converter {
-    fn new(gpu: &Gpu, src_w: u32, src_h: u32, src_fmt: DXGI_FORMAT, out_w: u32, out_h: u32, fps: u32, cpu_readback: bool) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(gpu: &Gpu, src_w: u32, src_h: u32, src_fmt: DXGI_FORMAT, out_w: u32, out_h: u32, fps: u32, cpu_readback: bool, blend: bool) -> Result<Self> {
         unsafe {
             let mut src = None;
             gpu.device.CreateTexture2D(
@@ -169,12 +175,33 @@ impl Converter {
                 None
             };
 
-            Ok(Self { src, src_w, src_h, src_fmt, vp, in_view: in_view.unwrap(), pool, next: 0, staging, out_w, out_h })
+            let blend = if blend {
+                match Blender::new(&gpu.device, &gpu.ctx, &src) {
+                    Ok(b) => {
+                        let mut v = None;
+                        gpu.vdev.CreateVideoProcessorInputView(&b.out, &vpe, &in_desc, Some(&mut v))?;
+                        Some((b, v.unwrap()))
+                    }
+                    Err(err) => {
+                        crate::log::write(&format!("frame blending unavailable: {err}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            Ok(Self { src, src_w, src_h, src_fmt, vp, in_view: in_view.unwrap(), pool, next: 0, staging, out_w, out_h, blend })
         }
     }
 
-    /// Convert the current desktop copy into the next pool texture.
+    /// Convert the current desktop copy (or, with blending, the blended frame)
+    /// into the next pool texture.
     fn convert(&mut self, gpu: &Gpu) -> Result<ID3D11Texture2D> {
+        let input = match &self.blend {
+            Some((_, v)) => v.clone(),
+            None => self.in_view.clone(),
+        };
         let (tex, view) = &self.pool[self.next];
         self.next = (self.next + 1) % self.pool.len();
         unsafe {
@@ -185,7 +212,7 @@ impl Converter {
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: ManuallyDrop::new(Some(self.in_view.clone())),
+                pInputSurface: ManuallyDrop::new(Some(input)),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: ManuallyDrop::new(None),
@@ -239,7 +266,8 @@ impl Duplicator {
         Ok(Self { output, dup: Some(dup), lost_since: None, last_retry: Instant::now() })
     }
 
-    fn grab(&mut self, device: &ID3D11Device) -> std::result::Result<Grab, String> {
+    /// Take the next desktop frame, waiting up to `timeout_ms` for one.
+    fn grab(&mut self, device: &ID3D11Device, timeout_ms: u32) -> std::result::Result<Grab, String> {
         if self.dup.is_none() {
             // Duplication was lost (resolution change, fullscreen switch, UAC
             // secure desktop...). Retry a few times per second.
@@ -265,7 +293,7 @@ impl Duplicator {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
-            match dup.AcquireNextFrame(0, &mut info, &mut res) {
+            match dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
                 Ok(()) => {
                     let tex = res.and_then(|r| r.cast::<ID3D11Texture2D>().ok());
                     match tex {
@@ -327,14 +355,21 @@ impl Pacer {
         (self.now_ticks() / self.interval).ceil() as u64
     }
 
-    /// Sleep until the next frame slot. Returns its timestamp.
-    fn wait(&mut self, stop: &AtomicBool) -> Option<i64> {
+    /// The next frame slot's time (100 ns), without waiting for it.
+    fn next_slot(&mut self) -> f64 {
         // If we fell behind (e.g. system hiccup), skip slots instead of bursting.
         let now_idx = self.now_index();
         if now_idx > self.next + 2 {
             self.next = now_idx;
         }
         let target = self.next as f64 * self.interval;
+        self.next += 1;
+        target
+    }
+
+    /// Sleep until the next frame slot. Returns its timestamp.
+    fn wait(&mut self, stop: &AtomicBool) -> Option<i64> {
+        let target = self.next_slot();
         loop {
             if stop.load(Ordering::Relaxed) {
                 return None;
@@ -355,9 +390,7 @@ impl Pacer {
             }
             std::thread::sleep(Duration::from_nanos(chunk as u64 * 100));
         }
-        let pts = target as i64;
-        self.next += 1;
-        Some(pts)
+        Some(target as i64)
     }
 }
 
@@ -434,7 +467,8 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
     ));
 
     let mut dup = Duplicator::new(m.output.clone(), &gpu.device).map_err(e("start screen capture"))?;
-    let mut conv = Converter::new(&gpu, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM, ow, oh, p.fps, !enc.gpu_input).map_err(e("video processor"))?;
+    let mut conv = Converter::new(&gpu, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM, ow, oh, p.fps, !enc.gpu_input, p.frame_blend).map_err(e("video processor"))?;
+    let blending = conv.blend.is_some();
 
     let codec = match vs.codec {
         crate::config::Codec::H264 => VideoCodec::H264,
@@ -443,8 +477,9 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
     };
     buf.set_video_format(ow, oh, p.fps, codec);
     status.video_ok(&format!(
-        "{ow}×{oh} · {} fps · {} Mbps · {} {}{note}",
+        "{ow}×{oh} · {} fps{} · {} Mbps · {} {}{note}",
         p.fps,
+        if blending { " blended" } else { "" },
         (bitrate + 500_000) / 1_000_000,
         vs.codec.label(),
         if enc.hardware { "GPU encoder" } else { "CPU encoder" }
@@ -454,21 +489,70 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
     let frame_dur = TICKS / p.fps as i64;
     let mut cpu_frame = Vec::new();
 
+    // Time (100 ns) the current desktop copy has been on screen since.
+    let mut shown_since = pacer.now_ticks();
+
+    // Copy a desktop frame into the converter's source texture (rebuilding the
+    // converter if the desktop changed size or format).
+    let take = |conv: &mut Converter, t: ID3D11Texture2D, dup: &Duplicator| -> std::result::Result<(), String> {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { t.GetDesc(&mut d) };
+        if d.Width != conv.src_w || d.Height != conv.src_h || d.Format != conv.src_fmt {
+            // Desktop resolution changed: rebuild the converter, keep the
+            // encoder (the video processor scales to the fixed output size).
+            crate::log::write(&format!("desktop changed to {}x{} (format {})", d.Width, d.Height, d.Format.0));
+            *conv = Converter::new(&gpu, d.Width, d.Height, d.Format, ow, oh, p.fps, !enc.gpu_input, p.frame_blend).map_err(e("video processor"))?;
+        }
+        unsafe { gpu.ctx.CopyResource(&conv.src, &t) };
+        dup.release();
+        Ok(())
+    };
+
     // Capture one frame, convert it, wrap it as an encoder input sample.
     let mut make_input = |pacer: &mut Pacer, conv: &mut Converter| -> std::result::Result<Option<windows::Win32::Media::MediaFoundation::IMFSample>, String> {
-        let Some(pts) = pacer.wait(stop) else { return Ok(None) };
-        if let Grab::Frame(t) = dup.grab(&gpu.device)? {
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            unsafe { t.GetDesc(&mut d) };
-            if d.Width != conv.src_w || d.Height != conv.src_h || d.Format != conv.src_fmt {
-                // Desktop resolution changed: rebuild the converter, keep the
-                // encoder (the video processor scales to the fixed output size).
-                crate::log::write(&format!("desktop changed to {}x{} (format {})", d.Width, d.Height, d.Format.0));
-                *conv = Converter::new(&gpu, d.Width, d.Height, d.Format, ow, oh, p.fps, !enc.gpu_input).map_err(e("video processor"))?;
+        let pts = if conv.blend.is_some() {
+            // Take every desktop frame until this clip frame is due, each
+            // weighted by how long it was on screen within the frame.
+            let target = pacer.next_slot();
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let left = target - pacer.now_ticks();
+                if left <= 0.0 {
+                    break;
+                }
+                let asked = Instant::now();
+                match dup.grab(&gpu.device, ((left / 10_000.0).ceil() as u32).clamp(1, 100))? {
+                    Grab::Frame(t) => {
+                        let now = pacer.now_ticks().min(target);
+                        if let Some((b, _)) = &mut conv.blend {
+                            b.add(((now - shown_since) / pacer.interval) as f32);
+                        }
+                        shown_since = now;
+                        take(conv, t, &dup)?;
+                    }
+                    // Capture lost and not retried yet: don't spin.
+                    Grab::None if asked.elapsed() < Duration::from_millis(1) => {
+                        std::thread::sleep(Duration::from_millis(((left / 10_000.0) as u64).clamp(1, 4)));
+                    }
+                    Grab::None => {}
+                }
             }
-            unsafe { gpu.ctx.CopyResource(&conv.src, &t) };
-            dup.release();
-        }
+            if let Some((b, _)) = &mut conv.blend {
+                // The image still showing covers the rest of the frame.
+                b.add((((target - shown_since) / pacer.interval) as f32).max(if b.is_empty() { 1.0 } else { 0.0 }));
+                b.resolve();
+            }
+            shown_since = target;
+            target as i64
+        } else {
+            let Some(pts) = pacer.wait(stop) else { return Ok(None) };
+            if let Grab::Frame(t) = dup.grab(&gpu.device, 0)? {
+                take(conv, t, &dup)?;
+            }
+            pts
+        };
         let tex = conv.convert(&gpu).map_err(e("convert frame"))?;
         let sample = if enc.gpu_input {
             texture_sample(&tex, pts, frame_dur)
@@ -507,9 +591,9 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
                 buf.push_video(pts, data, key);
             }
         }
-        if last_mem_log.elapsed() > Duration::from_secs(60) {
+        if last_mem_log.elapsed() > Duration::from_secs(10) {
             last_mem_log = Instant::now();
-            crate::log::write(&format!("buffer holds {:.1} MB", buf.memory_bytes() as f64 / 1e6));
+            status.buffer_mb(((buf.memory_bytes() + 500_000) / 1_000_000) as u32);
         }
     }
 }

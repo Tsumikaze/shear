@@ -34,9 +34,9 @@ in **Settings → General**. If you move the exe later, toggle it off and on aga
 | Action | How |
 | --- | --- |
 | Save a clip | Press **Alt + F10**, or click **Save last 30 s** in the window, or right-click the tray icon → *Save clip* |
-| See your clips | Click the tray icon. Click a thumbnail to play it. **Copy** puts it on the clipboard for Discord. **···** (or right-click) has rename, show in folder and delete (to the Recycle Bin) |
+| See your clips | Click the tray icon. Click a clip to open it in the editor, where it starts playing. **Copy** puts it on the clipboard for Discord. **···** (or right-click) has open in video player, rename, show in folder and delete (to the Recycle Bin) |
 | Make a clip longer | Press the hotkey again within 10 s: the clip you just saved is extended |
-| Trim | **···** → *Trim…*: play the clip (Space), drag the white handles, check with *Play selection*, then *Save as new clip* or *Replace original*. Lossless and instant |
+| Trim | Click the clip to open the editor: play it (Space), drag the white handles, check with *Play selection*, then *Save as new clip* or *Replace original*. Lossless and instant. Each audio track (game, microphone) has its own waveform line under the timeline |
 | Send to Discord | **Copy**, then Ctrl+V. If it's too big: **···** → *Shrink for Discord*. The small copy is made and copied for you |
 | Keep a clip forever | Click its ☆. Favourites are never auto-deleted |
 | Find a clip | Search box, game filter, sort menu and *Favourites* filter above the list |
@@ -51,8 +51,7 @@ Existing folders are matched automatically. New games get a folder of their own,
 clips from the desktop are saved in the main folder.
 
 A short sound confirms each save (pick from four, and set the volume, in Settings → Saving). Nothing pops up on screen, though you can turn
-notifications on. The tray icon's dot shows the state: **red** = recording,
-**grey** = starting, **amber** = problem (hover it for details).
+notifications on. Hover the tray icon to see the recorder's state.
 
 ## Settings
 
@@ -60,9 +59,10 @@ notifications on. The tray icon's dot shows the state: **red** = recording,
 - **Monitor**: which screen to record
 - **Resolution**: Native, 1440p, 1080p, 720p (downscaling happens on the GPU)
 - **Frame rate**: 30, 60, 120, 144
+- **Frame blending** (on by default): on a monitor faster than the clip (e.g. 240 Hz into 60 fps), every refresh is blended into the clip's frames for smooth motion blur
 - **Codec**: H.264 (plays everywhere), HEVC or AV1 (about 35 % smaller; needs a GPU that encodes them, else H.264 is used)
 - **Quality**: Low / Medium / High / Ultra. The page shows the bitrate and how much RAM the buffer uses.
-- **Audio**: system audio and/or microphone (mixed into one track). Pick which mic, set its volume, and watch the live level meter to check it works
+- **Audio**: system audio and/or microphone. With both on, clips get the mix plus separate *Game* and *Microphone* tracks. Pick which mic, set its volume, and watch the live level meter to check it works
 - **Sharing**: your Discord upload limit (10 / 50 / 500 MB presets, or any custom size). *Copy* and *Shrink for Discord* fit clips to it
 - **Cleanup** (off by default): keep clips under a size limit and/or delete clips older
   than N days, oldest first. Only clips made by Shear are touched (older videos from
@@ -72,10 +72,11 @@ notifications on. The tray icon's dot shows the state: **red** = recording,
 ## How it works (why it's light)
 
 ```
-Desktop Duplication (GPU) ─► D3D11 video processor: BGRA→NV12 + scale (GPU)
+Desktop Duplication (GPU) ─► optional frame blending (GPU)
+        ─► D3D11 video processor: BGRA→NV12 + scale (GPU)
         ─► hardware H.264 / HEVC / AV1 encoder via Media Foundation (GPU, e.g. AMD VCN)
         ─► compressed packets in a RAM ring buffer (last N seconds)
-WASAPI loopback + mic ─► 48 kHz mixer (timestamp-aligned) ─► AAC ─► same ring buffer
+WASAPI loopback + mic ─► 48 kHz mixer (timestamp-aligned) ─► AAC (mix, game, mic) ─► same ring buffer
 
 Hotkey ─► copy buffer ─► MP4 (no re-encoding, ~50 ms for a 30 s clip)
 ```
@@ -84,7 +85,7 @@ Hotkey ─► copy buffer ─► MP4 (no re-encoding, ~50 ms for a 30 s clip)
 - Nothing is written to disk until you save, so there's no constant disk activity.
 - The background recorder has no UI framework loaded. The window is a separate
   process that only exists while it's open.
-- RAM use is roughly `bitrate × clip length` (about 180 MB for 30 s of 1440p60 on *High*).
+- RAM use is roughly `bitrate × clip length` (about 180 MB for 30 s of 1440p60 on *High*). The sidebar shows the real number.
 
 ## Updating
 

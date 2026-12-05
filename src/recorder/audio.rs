@@ -393,18 +393,43 @@ impl Drop for Device {
     }
 }
 
+/// One AAC track being produced: its own encoder and pending PCM.
+struct Lane {
+    enc: AacEncoder,
+    pending: Vec<i16>,
+    aac_index: i64,
+}
+
+impl Lane {
+    fn push(&mut self, samples: &[[f32; 2]]) {
+        for m in samples {
+            self.pending.push((m[0].clamp(-1.0, 1.0) * 32767.0) as i16);
+            self.pending.push((m[1].clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    }
+
+    /// Encode once ~100 ms are pending. Every lane gets the same number of
+    /// samples at the same time, so their AAC frames line up one-to-one.
+    fn flush(&mut self, track: usize, pending_start: u64, base_pts: i64, buf: &ClipBuffer) {
+        let pts = (pending_start as i64 * TICKS) / AUDIO_RATE as i64;
+        match self.enc.encode(&self.pending, pts) {
+            Ok(frames) => {
+                for f in frames {
+                    let pts = base_pts + (self.aac_index * AAC_FRAME * TICKS) / AUDIO_RATE as i64;
+                    self.aac_index += 1;
+                    buf.push_audio(track, pts, f);
+                }
+            }
+            Err(e) => crate::log::write(&format!("AAC encode: {e}")),
+        }
+        self.pending.clear();
+    }
+}
+
 pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: Arc<AtomicBool>, buf: Arc<ClipBuffer>, status: StatusSink) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let enc = match AacEncoder::create() {
-        Ok(e) => e,
-        Err(e) => {
-            crate::log::write(&format!("AAC encoder: {e}"));
-            status.audio(&format!("No audio: AAC encoder unavailable ({e})"));
-            return;
-        }
-    };
     let mut sources = Vec::new();
     if system {
         sources.push(Source::new(Kind::Loopback, None));
@@ -412,6 +437,28 @@ pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: A
     if let Some(m) = &mic {
         sources.push(Source::new(Kind::Mic, Some(m)));
     }
+    // Track 0 is what you heard. With both sources on, the game audio and the
+    // microphone are also kept as tracks of their own (1 and 2), so the editor
+    // can show them apart. AAC at this rate is cheap: each track costs ~20 KB/s.
+    let n_lanes = if sources.len() > 1 { 1 + sources.len() } else { 1 };
+    let mut lanes = Vec::new();
+    for _ in 0..n_lanes {
+        match AacEncoder::create() {
+            Ok(enc) => lanes.push(Lane { enc, pending: Vec::with_capacity(AAC_FRAME as usize * 16), aac_index: 0 }),
+            Err(e) if lanes.is_empty() => {
+                crate::log::write(&format!("AAC encoder: {e}"));
+                status.audio(&format!("No audio: AAC encoder unavailable ({e})"));
+                return;
+            }
+            Err(e) => {
+                // Separate tracks are a bonus: keep just the mix.
+                crate::log::write(&format!("AAC encoder for separate tracks: {e}"));
+                lanes.truncate(1);
+                break;
+            }
+        }
+    }
+    buf.set_audio_tracks(lanes.len());
     let describe = |sources: &Vec<Source>| sources.iter().map(|s| s.describe()).collect::<Vec<_>>().join(" + ");
     let mut described = describe(&sources);
     status.audio(&described);
@@ -419,12 +466,11 @@ pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: A
     let clock = Clock::new(start);
     // Start counting from "now" on the shared clock so we line up with video.
     let mut produced: u64 = (start.elapsed().as_secs_f64() * RATE) as u64;
-    let first_sample = produced;
-    let mut pending: Vec<i16> = Vec::with_capacity(AAC_FRAME as usize * 8);
+    let base_pts = (produced as i64 * TICKS) / AUDIO_RATE as i64;
     let mut pending_start = produced;
-    let mut aac_index: i64 = 0;
-    let base_pts = (first_sample as i64 * TICKS) / AUDIO_RATE as i64;
+    let mut pending_len = 0usize;
     let mut mix: Vec<[f32; 2]> = Vec::new();
+    let mut each: Vec<[f32; 2]> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(10));
@@ -445,30 +491,31 @@ pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: A
         let need = (target - produced) as usize;
         mix.clear();
         mix.resize(need, [0.0; 2]);
-        for s in sources.iter_mut() {
-            s.mix_into(produced, &mut mix);
-        }
-        produced = target;
-        for m in &mix {
-            pending.push((m[0].clamp(-1.0, 1.0) * 32767.0) as i16);
-            pending.push((m[1].clamp(-1.0, 1.0) * 32767.0) as i16);
-        }
-
-        // Feed the encoder in ~100 ms chunks.
-        if pending.len() >= (AUDIO_RATE as usize / 10) * 2 {
-            let pts = (pending_start as i64 * TICKS) / AUDIO_RATE as i64;
-            match enc.encode(&pending, pts) {
-                Ok(frames) => {
-                    for f in frames {
-                        let pts = base_pts + (aac_index * AAC_FRAME * TICKS) / AUDIO_RATE as i64;
-                        aac_index += 1;
-                        buf.push_audio(pts, f);
-                    }
+        for (i, s) in sources.iter_mut().enumerate() {
+            if lanes.len() > 1 {
+                each.clear();
+                each.resize(need, [0.0; 2]);
+                s.mix_into(produced, &mut each);
+                for (m, e) in mix.iter_mut().zip(&each) {
+                    m[0] += e[0];
+                    m[1] += e[1];
                 }
-                Err(e) => crate::log::write(&format!("AAC encode: {e}")),
+                lanes[1 + i].push(&each);
+            } else {
+                s.mix_into(produced, &mut mix);
             }
-            pending_start += (pending.len() / 2) as u64;
-            pending.clear();
+        }
+        lanes[0].push(&mix);
+        produced = target;
+        pending_len += need;
+
+        // Feed the encoders in ~100 ms chunks.
+        if pending_len >= AUDIO_RATE as usize / 10 {
+            for (track, lane) in lanes.iter_mut().enumerate() {
+                lane.flush(track, pending_start, base_pts, &buf);
+            }
+            pending_start += pending_len as u64;
+            pending_len = 0;
         }
     }
 }

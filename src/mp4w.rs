@@ -96,7 +96,11 @@ pub fn stsd(entry: Vec<u8>) -> Vec<u8> {
 
 pub enum TrackKind {
     Video { width: u32, height: u32 },
-    Audio,
+    /// `enabled`: players use it by default. Audio tracks that are
+    /// alternatives to each other share an alternate `group` (0 = none), so a
+    /// player plays only one of them. `name` shows up in players that list
+    /// tracks (and in Shear's editor).
+    Audio { enabled: bool, group: u16, name: String },
 }
 
 /// One track's samples as written to `mdat`.
@@ -184,14 +188,14 @@ impl Track {
 
     /// The complete `trak` box. `language` is the packed ISO-639 code from `mdhd` (0x55C4 = "und").
     pub fn trak(&self, id: u32, timescale: u32, movie_ms: u32, kind: TrackKind, stsd_box: Vec<u8>, language: u16) -> Vec<u8> {
-        let (video, w, h) = match kind {
-            TrackKind::Video { width, height } => (true, width, height),
-            TrackKind::Audio => (false, 0, 0),
+        let (video, w, h, enabled, group, name) = match kind {
+            TrackKind::Video { width, height } => (true, width, height, true, 0, "VideoHandler".to_string()),
+            TrackKind::Audio { enabled, group, name } => (false, 0, 0, enabled, group, name),
         };
         let tkhd = full(
             b"tkhd",
             0,
-            3, // enabled, in movie
+            if enabled { 3 } else { 2 }, // (enabled) | in movie
             &matrix(
                 W::new()
                     .u32(0)
@@ -201,7 +205,7 @@ impl Track {
                     .u32(movie_ms)
                     .zeros(8)
                     .u16(0)
-                    .u16(if video { 0 } else { 1 })
+                    .u16(group)
                     .u16(if video { 0 } else { 0x0100 })
                     .u16(0),
             )
@@ -210,8 +214,10 @@ impl Track {
             .0,
         );
         let mdhd = full(b"mdhd", 0, 0, &W::new().u32(0).u32(0).u32(timescale).u32(self.duration() as u32).u16(language).u16(0).0);
-        let (handler, name): (&[u8; 4], &[u8]) = if video { (b"vide", b"VideoHandler\0") } else { (b"soun", b"SoundHandler\0") };
-        let hdlr = full(b"hdlr", 0, 0, &W::new().u32(0).bytes(handler).zeros(12).bytes(name).0);
+        let handler: &[u8; 4] = if video { b"vide" } else { b"soun" };
+        let mut name = name.into_bytes();
+        name.push(0);
+        let hdlr = full(b"hdlr", 0, 0, &W::new().u32(0).bytes(handler).zeros(12).bytes(&name).0);
         let xmhd = if video { full(b"vmhd", 0, 1, &[0; 8]) } else { full(b"smhd", 0, 0, &[0; 4]) };
         let dref = full(b"dref", 0, 0, &cat(&[W::new().u32(1).0, full(b"url ", 0, 1, &[])]));
         let dinf = bx(b"dinf", &dref);

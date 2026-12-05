@@ -4,10 +4,20 @@
 use super::media::{FrameGrabber, FrameRequest};
 use super::player::{Player, PlayerEvent};
 use super::theme::*;
+use super::waveform::{self, Waveforms};
 use super::widgets::*;
 use crate::clipfile::{self, ClipInfo};
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Sense, Vec2};
 use std::path::PathBuf;
+
+/// Full-resolution frames shown smaller: mipmaps keep the downscale sharp
+/// and free of shimmering.
+const FRAME_TEX: egui::TextureOptions = egui::TextureOptions {
+    magnification: egui::TextureFilter::Linear,
+    minification: egui::TextureFilter::Linear,
+    wrap_mode: egui::TextureWrapMode::ClampToEdge,
+    mipmap_mode: Some(egui::TextureFilter::Linear),
+};
 
 pub enum EditorAction {
     None,
@@ -40,15 +50,18 @@ pub struct Editor {
     /// "H.264", "HEVC", "AV1"... (for the no-preview hint)
     codec: &'static str,
     opened: std::time::Instant,
+    /// One waveform line per audio track (game, microphone), decoded in the background.
+    waves: Waveforms,
 }
 
 impl Editor {
-    pub fn open(path: PathBuf, grabber: &FrameGrabber) -> Self {
+    /// Open a clip; `autoplay` starts playing it from the beginning.
+    pub fn open(path: PathBuf, grabber: &FrameGrabber, ctx: &egui::Context, autoplay: bool) -> Self {
         let info = clipfile::probe(&path);
         let end = info.as_ref().map(|i| i.duration).unwrap_or(0.0);
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let mut e = Self {
-            path,
+            path: path.clone(),
             name,
             info,
             start: 0.0,
@@ -62,9 +75,13 @@ impl Editor {
             player: None,
             codec: "",
             opened: std::time::Instant::now(),
+            waves: Waveforms::load(path.clone(), ctx.clone()),
         };
         e.codec = clipfile::quick_info(&e.path).map(|q| q.codec_name()).unwrap_or("");
         e.request(grabber, 0.0, false);
+        if autoplay && e.info.is_ok() {
+            e.play(ctx, 0.0, None);
+        }
         e
     }
 
@@ -110,16 +127,19 @@ impl Editor {
         // Playback frames move the playhead; scrub frames only show when paused.
         let mut ended = false;
         if let Some(p) = &self.player {
+            // Only the newest frame is uploaded.
+            let mut newest = None;
             for ev in p.poll() {
                 match ev {
-                    PlayerEvent::Frame(t, img) => {
-                        self.cursor = t;
-                        match &mut self.frame {
-                            Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
-                            None => self.frame = Some(ctx.load_texture("trim-frame", img, egui::TextureOptions::LINEAR)),
-                        }
-                    }
+                    PlayerEvent::Frame(t, img) => newest = Some((t, img)),
                     PlayerEvent::Ended => ended = true,
+                }
+            }
+            if let Some((t, img)) = newest {
+                self.cursor = t;
+                match &mut self.frame {
+                    Some(tex) => tex.set(img, FRAME_TEX),
+                    None => self.frame = Some(ctx.load_texture("trim-frame", img, FRAME_TEX)),
                 }
             }
         }
@@ -131,7 +151,7 @@ impl Editor {
             if let Some(f) = grabbed.filter(|f| f.id >= self.shown_id) {
                 self.shown_id = f.id;
                 if let Some(img) = f.image {
-                    self.frame = Some(ctx.load_texture("trim-frame", img, egui::TextureOptions::LINEAR));
+                    self.frame = Some(ctx.load_texture("trim-frame", img, FRAME_TEX));
                 }
             }
         }
@@ -141,7 +161,7 @@ impl Editor {
                 action = EditorAction::Back;
             }
             ui.add_space(6.0);
-            ui.heading("Trim");
+            ui.heading("Editor");
             ui.add(egui::Label::new(RichText::new(&self.name).size(14.0).color(TEXT_DIM)).truncate());
         });
         ui.add_space(12.0);
@@ -158,7 +178,9 @@ impl Editor {
 
         // Preview
         let w = ui.available_width();
-        let h = (w * 9.0 / 16.0).min(ui.available_height() - 150.0).max(120.0);
+        let n_lanes = self.waves.poll().map(|l| l.len()).unwrap_or(0);
+        let lanes_h = n_lanes as f32 * (LANE_H + LANE_GAP);
+        let h = (w * 9.0 / 16.0).min(ui.available_height() - 150.0 - lanes_h).max(120.0);
         let (prect, presp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
         ui.painter().rect_filled(prect, R, Color32::from_rgb(8, 8, 8));
         if let Some(t) = &self.frame {
@@ -189,9 +211,10 @@ impl Editor {
         }
         ui.add_space(10.0);
 
-        // Timeline
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click_and_drag());
-        let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 6.0, rect.top() + 6.0), egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0));
+        // Timeline, with a waveform line per audio track underneath. The
+        // whole area scrubs; the handles are grabbed by their x position.
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0 + lanes_h), Sense::click_and_drag());
+        let bar = egui::Rect::from_min_max(egui::pos2(rect.left() + 6.0, rect.top() + 6.0), egui::pos2(rect.right() - 6.0, rect.top() + 40.0));
         let x_of = |t: f64| bar.left() + (t / dur) as f32 * bar.width();
         let t_of = |x: f32| (((x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64) * dur;
         let p = ui.painter();
@@ -208,6 +231,18 @@ impl Editor {
             let x = x_of(t);
             let hr = egui::Rect::from_center_size(egui::pos2(x, bar.center().y), Vec2::new(7.0, bar.height() + 6.0));
             p.rect_filled(hr, 3.0, ACCENT);
+        }
+        if let Some(lanes) = self.waves.lanes.as_deref() {
+            for (i, lane) in lanes.iter().enumerate() {
+                let top = bar.bottom() + 6.0 + LANE_GAP + i as f32 * (LANE_H + LANE_GAP);
+                let lr = egui::Rect::from_min_max(egui::pos2(bar.left(), top), egui::pos2(bar.right(), top + LANE_H));
+                p.rect_filled(lr, 6.0, Color32::from_rgb(14, 14, 18));
+                waveform::paint(p, lr.shrink2(Vec2::new(0.0, 3.0)), lane, dur, (self.start, self.end));
+                let label = p.layout_no_wrap(lane.name.clone(), egui::FontId::proportional(11.0), TEXT_DIM);
+                let lpos = lr.left_top() + Vec2::new(8.0, 5.0);
+                p.rect_filled(egui::Rect::from_min_size(lpos - Vec2::new(4.0, 2.0), label.size() + Vec2::new(8.0, 4.0)), 4.0, Color32::from_black_alpha(170));
+                p.galley(lpos, label, TEXT_DIM);
+            }
         }
         let cx = x_of(self.cursor);
         p.line_segment([egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())], egui::Stroke::new(2.0_f32, RED));
@@ -316,6 +351,9 @@ impl Editor {
         action
     }
 }
+
+const LANE_H: f32 = 40.0;
+const LANE_GAP: f32 = 6.0;
 
 fn paint_play_icon(p: &egui::Painter, c: egui::Pos2, size: f32, color: Color32) {
     let pts = vec![c + Vec2::new(-size * 0.45, -size * 0.6), c + Vec2::new(size * 0.65, 0.0), c + Vec2::new(-size * 0.45, size * 0.6)];

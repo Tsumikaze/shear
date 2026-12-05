@@ -58,14 +58,29 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
 }
 
 /// Run ProcessOutput once. `Ok(None)` means "needs more input".
-fn process_output(mft: &IMFTransform, provides: bool, size: u32) -> Result<Option<IMFSample>> {
+/// An output sample for encoders that don't provide their own. It's allocated
+/// once and reused for every frame (the bytes are copied out right away), so
+/// the recorder doesn't allocate a frame-sized buffer 60 times a second.
+fn scratch_sample(size: u32) -> Result<IMFSample> {
     unsafe {
-        let sample = if provides {
-            None
-        } else {
-            let s = MFCreateSample()?;
-            s.AddBuffer(&MFCreateMemoryBuffer(size.max(1 << 16))?)?;
-            Some(s)
+        let s = MFCreateSample()?;
+        s.AddBuffer(&MFCreateMemoryBuffer(size.max(1 << 16))?)?;
+        Ok(s)
+    }
+}
+
+fn process_output(mft: &IMFTransform, scratch: Option<&IMFSample>) -> Result<Option<IMFSample>> {
+    unsafe {
+        let sample = match scratch {
+            Some(s) => {
+                // Forget the previous frame's flags (e.g. CleanPoint) and length.
+                s.DeleteAllItems()?;
+                if let Ok(b) = s.GetBufferByIndex(0) {
+                    b.SetCurrentLength(0)?;
+                }
+                Some(s.clone())
+            }
+            None => None,
         };
         let mut out = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
@@ -96,8 +111,8 @@ fn process_output(mft: &IMFTransform, provides: bool, size: u32) -> Result<Optio
 pub struct VideoEncoder {
     mft: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
-    provides_samples: bool,
-    out_size: u32,
+    /// Reused output sample when the encoder doesn't provide one.
+    scratch: Option<IMFSample>,
     /// True when the encoder takes D3D11 textures directly.
     pub gpu_input: bool,
     pub name: String,
@@ -260,8 +275,7 @@ impl VideoEncoder {
         Ok(Self {
             mft,
             events,
-            provides_samples: provides,
-            out_size: info.cbSize.max(s.width * s.height * 2),
+            scratch: if provides { None } else { Some(scratch_sample(info.cbSize.max(s.width * s.height * 3 / 2))?) },
             gpu_input: manager.is_some(),
             name: String::new(),
             hardware,
@@ -293,7 +307,7 @@ impl VideoEncoder {
     /// Returns (pts in 100 ns, bitstream bytes, encoder says keyframe) or None.
     /// H.264/HEVC come as Annex-B, AV1 as a low-overhead OBU stream.
     pub fn output(&self) -> Result<Option<(i64, Vec<u8>, bool)>> {
-        match process_output(&self.mft, self.provides_samples, self.out_size)? {
+        match process_output(&self.mft, self.scratch.as_ref())? {
             Some(s) => unsafe {
                 let pts = s.GetSampleTime().unwrap_or(0);
                 let key = s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
@@ -372,8 +386,7 @@ pub const AUDIO_RATE: u32 = 48_000;
 
 pub struct AacEncoder {
     mft: IMFTransform,
-    provides_samples: bool,
-    out_size: u32,
+    scratch: Option<IMFSample>,
 }
 
 impl AacEncoder {
@@ -427,7 +440,7 @@ impl AacEncoder {
         let provides = info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32 != 0;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-        Ok(Self { mft, provides_samples: provides, out_size: info.cbSize.max(8192) })
+        Ok(Self { mft, scratch: if provides { None } else { Some(scratch_sample(info.cbSize.max(8192))?) } })
     }
 
     /// Feed interleaved stereo i16 PCM; returns finished AAC frames.
@@ -441,14 +454,14 @@ impl AacEncoder {
                 Ok(()) => break,
                 Err(e) if e.code() == MF_E_NOTACCEPTING && attempt == 0 => {
                     // Encoder is full: drain it, then retry.
-                    while let Some(out) = process_output(&self.mft, self.provides_samples, self.out_size)? {
+                    while let Some(out) = process_output(&self.mft, self.scratch.as_ref())? {
                         frames.push(sample_bytes(&out)?);
                     }
                 }
                 Err(e) => return Err(e),
             }
         }
-        while let Some(out) = process_output(&self.mft, self.provides_samples, self.out_size)? {
+        while let Some(out) = process_output(&self.mft, self.scratch.as_ref())? {
             frames.push(sample_bytes(&out)?);
         }
         frames.retain(|f| !f.is_empty());

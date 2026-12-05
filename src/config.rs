@@ -176,6 +176,10 @@ pub struct Config {
     pub resolution: Resolution,
     pub quality: Quality,
     pub codec: Codec,
+    /// Blend every screen refresh between two clip frames into that frame
+    /// (e.g. 240 Hz → 60 fps), like a camera shutter: smooth motion blur
+    /// instead of skipped frames.
+    pub frame_blend: bool,
     /// Index into the list of desktop monitors (see `display::monitors`).
     pub monitor: u32,
     pub system_audio: bool,
@@ -222,6 +226,7 @@ impl Default for Config {
             resolution: Resolution::Native,
             quality: Quality::High,
             codec: Codec::H264,
+            frame_blend: true,
             monitor: 0,
             system_audio: true,
             microphone: false,
@@ -271,8 +276,18 @@ impl Config {
     /// Settings whose change requires restarting the capture pipeline.
     /// (Mic volume is applied live and isn't part of it.)
     #[allow(clippy::type_complexity)]
-    pub fn capture_key(&self) -> (u32, Resolution, Quality, Codec, u32, bool, bool, Option<String>) {
-        (self.fps, self.resolution, self.quality, self.codec, self.monitor, self.system_audio, self.microphone, self.mic_device.clone())
+    pub fn capture_key(&self) -> (u32, Resolution, Quality, Codec, bool, u32, bool, bool, Option<String>) {
+        (
+            self.fps,
+            self.resolution,
+            self.quality,
+            self.codec,
+            self.frame_blend,
+            self.monitor,
+            self.system_audio,
+            self.microphone,
+            self.mic_device.clone(),
+        )
     }
 
     /// Video bitrate for an output size with the chosen quality and codec.
@@ -303,4 +318,7 @@ pub struct Status {
     pub video: String,
     pub audio: String,
     pub error: String,
+    /// RAM held by the replay buffer, in MB.
+    #[serde(default)]
+    pub buffer_mb: u32,
 }

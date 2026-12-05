@@ -8,7 +8,7 @@ use super::media::{attrs, mf_thread_init, pack, unpack, ALL_STREAMS, FIRST_AUDIO
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{Result, GUID, HSTRING, PROPVARIANT};
@@ -32,7 +32,9 @@ impl Player {
     /// Play `path` from `from` seconds, stopping at `until` (None = end of clip).
     pub fn start(ctx: egui::Context, path: PathBuf, from: f64, until: Option<f64>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = channel();
+        // At most two frames waiting: if the window falls behind, frames are
+        // dropped instead of piling up in memory.
+        let (tx, rx) = sync_channel(2);
         // Both threads count from the same moment so picture and sound line up.
         let t0 = Instant::now() + Duration::from_millis(120);
         {
@@ -100,17 +102,19 @@ unsafe fn video_loop(
     until: Option<f64>,
     t0: Instant,
     stop: &AtomicBool,
-    tx: &Sender<PlayerEvent>,
+    tx: &SyncSender<PlayerEvent>,
     ctx: &egui::Context,
 ) -> Result<()> {
-    // Let Media Foundation decode, convert to RGB32 and scale (to ≤ 960×540).
+    // Let Media Foundation decode and convert to RGB32 at the clip's own
+    // resolution (only clips above 4K are scaled down); the window's GPU
+    // scales it for display.
     let a = attrs(&[(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)], &[])?;
     let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &a)?;
     reader.SetStreamSelection(ALL_STREAMS, false)?;
     reader.SetStreamSelection(FIRST_VIDEO, true)?;
     let native = reader.GetNativeMediaType(FIRST_VIDEO, 0)?;
     let (sw, sh) = unpack(native.GetUINT64(&MF_MT_FRAME_SIZE)?);
-    let scale = (sw as f64 / 960.0).max(sh as f64 / 540.0).max(1.0);
+    let scale = (sw as f64 / 3840.0).max(sh as f64 / 2160.0).max(1.0);
     let (w, h) = (((sw as f64 / scale) as u32) & !1, ((sh as f64 / scale) as u32) & !1);
     let t = MFCreateMediaType()?;
     t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -145,8 +149,9 @@ unsafe fn video_loop(
         if !sleep_until(due, stop) {
             break;
         }
-        if tx.send(PlayerEvent::Frame(t, image)).is_err() {
-            break;
+        match tx.try_send(PlayerEvent::Frame(t, image)) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => break,
         }
         ctx.request_repaint();
     }

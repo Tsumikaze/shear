@@ -6,6 +6,7 @@ mod media;
 mod micmeter;
 mod player;
 mod theme;
+mod waveform;
 mod widgets;
 
 use crate::config::{vk_name, Codec, Config, Hotkey, Quality, Resolution, Status};
@@ -296,6 +297,9 @@ impl App {
                 if !s.audio.is_empty() {
                     l.push(s.audio.clone());
                 }
+                if s.buffer_mb > 0 {
+                    l.push(format!("Buffer uses {} MB of RAM", s.buffer_mb));
+                }
                 if !s.error.is_empty() {
                     l.push(s.error.clone());
                 }
@@ -544,7 +548,7 @@ impl App {
         }
         let want_hover_frames = scrub.is_some();
         if tresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            act = Some(ClipAction::Play(path.clone()));
+            act = Some(ClipAction::Edit(path.clone(), true));
         }
         ui.add_space(14.0);
 
@@ -608,8 +612,8 @@ impl App {
             if button(ui, "Copy").on_hover_text(format!("Copy to paste into Discord. Clips over {limit} MB are shrunk to fit first")).clicked() {
                 act = Some(ClipAction::Copy(path.clone()));
             }
-            if button(ui, "Play").clicked() {
-                act = Some(ClipAction::Play(path.clone()));
+            if button(ui, "Play").on_hover_text("Play in Shear's editor").clicked() {
+                act = Some(ClipAction::Edit(path.clone(), true));
             }
             if star_button(ui, favorite).clicked() {
                 act = Some(ClipAction::Favorite(path.clone(), !favorite));
@@ -631,8 +635,8 @@ impl App {
         if want_hover_frames {
             self.request_hover_frames(&path);
         }
-        if row_resp.double_clicked() && act.is_none() {
-            act = Some(ClipAction::Play(path));
+        if (row_resp.clicked() || row_resp.double_clicked()) && act.is_none() {
+            act = Some(ClipAction::Edit(path, true));
         }
         act
     }
@@ -676,11 +680,17 @@ impl App {
 
     fn do_action(&mut self, a: ClipAction) {
         match a {
-            ClipAction::Trim(p) => {
+            ClipAction::Edit(p, autoplay) => {
+                // The editor reads MP4s; anything else (e.g. .mkv from other recorders) opens in the player.
+                if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+                    win::open_path(&p);
+                    return;
+                }
                 let grabber = self.grabber.get_or_insert_with(|| FrameGrabber::new(self.ctx.clone()));
-                self.editor = Some(Editor::open(p, grabber));
+                self.editor = Some(Editor::open(p, grabber, &self.ctx, autoplay));
                 self.page = Page::Editor;
             }
+            ClipAction::External(p) => win::open_path(&p),
             ClipAction::Shrink(p, mb) => {
                 if !self.shrinking.contains_key(&p) {
                     self.shrinking.insert(p.clone(), 0.0);
@@ -699,7 +709,6 @@ impl App {
                     self.toast("Couldn't change the favourite");
                 }
             }
-            ClipAction::Play(p) => win::open_path(&p),
             ClipAction::Reveal(p) => win::show_in_folder(&p),
             ClipAction::Copy(p) => self.copy_for_discord(p),
             ClipAction::CopyOriginal(p) => {
@@ -818,6 +827,10 @@ impl App {
                     changed |= chips(ui, &mut self.cfg.fps, &opts);
                 });
                 divider(ui);
+                setting_row(ui, "Frame blending", "Blends every screen refresh into each frame: smooth motion blur on high-Hz monitors", |ui| {
+                    changed |= toggle(ui, &mut self.cfg.frame_blend).changed();
+                });
+                divider(ui);
                 setting_row(ui, "Codec", "AV1 / HEVC: ~35% smaller, some apps can't play them", |ui| {
                     let opts: Vec<(Codec, String)> = Codec::ALL.iter().rev().map(|c| (*c, c.label().to_string())).collect();
                     changed |= chips(ui, &mut self.cfg.codec, &opts);
@@ -830,13 +843,15 @@ impl App {
                 let (mw, mh) = self.monitors.get(self.cfg.monitor as usize).map(|m| (m.1, m.2)).unwrap_or((1920, 1080));
                 let (ow, oh) = self.cfg.resolution.output_size(mw, mh);
                 let br = self.cfg.video_bitrate(ow, oh, self.cfg.codec);
-                let ram = (br as f64 / 8.0 + 24_000.0) * (self.cfg.clip_seconds + 12) as f64;
+                // ~20 KB/s per AAC track: one, or three with game + mic kept apart.
+                let audio = if self.cfg.system_audio && self.cfg.microphone { 60_000.0 } else { 20_000.0 };
+                let ram = (br as f64 / 8.0 + audio) * (self.cfg.clip_seconds + 2) as f64;
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
                         "{ow}×{oh} · ~{} Mbps · about {} per clip · uses ~{} of RAM · encoded on your GPU",
                         (br + 500_000) / 1_000_000,
-                        fmt_size((ram * self.cfg.clip_seconds as f64 / (self.cfg.clip_seconds + 12) as f64) as u64),
+                        fmt_size((ram * self.cfg.clip_seconds as f64 / (self.cfg.clip_seconds + 2) as f64) as u64),
                         fmt_size(ram as u64)
                     ))
                     .size(12.0)
@@ -1423,17 +1438,17 @@ impl App {
 fn clip_menu(ui: &mut egui::Ui, path: &std::path::Path, favorite: bool, limit_mb: u32) -> Option<ClipAction> {
     let mut act = None;
     let p = || path.to_path_buf();
-    if ui.button("Play").clicked() {
-        act = Some(ClipAction::Play(p()));
+    if ui.button("Open in editor").clicked() {
+        act = Some(ClipAction::Edit(p(), false));
+    }
+    if ui.button("Open in video player").clicked() {
+        act = Some(ClipAction::External(p()));
     }
     if ui.button("Copy for Discord").clicked() {
         act = Some(ClipAction::Copy(p()));
     }
     if ui.button("Copy original file").clicked() {
         act = Some(ClipAction::CopyOriginal(p()));
-    }
-    if ui.button("Trim…").clicked() {
-        act = Some(ClipAction::Trim(p()));
     }
     if ui.button(format!("Shrink for Discord ({limit_mb} MB)")).clicked() {
         act = Some(ClipAction::Shrink(p(), limit_mb));
@@ -1497,10 +1512,12 @@ fn star_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
 }
 
 enum ClipAction {
-    Trim(PathBuf),
+    /// Open in Shear's editor; `true` = start playing right away.
+    Edit(PathBuf, bool),
+    /// Open in Windows' default video player.
+    External(PathBuf),
     Shrink(PathBuf, u32),
     Favorite(PathBuf, bool),
-    Play(PathBuf),
     Copy(PathBuf),
     CopyOriginal(PathBuf),
     Reveal(PathBuf),
