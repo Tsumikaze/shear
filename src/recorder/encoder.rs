@@ -132,6 +132,8 @@ pub struct VideoSettings {
     pub fps: u32,
     pub bitrate: u32,
     pub codec: crate::config::Codec,
+    /// 0 = fastest … 100 = best quality (CODECAPI_AVEncCommonQualityVsSpeed).
+    pub quality_vs_speed: u32,
 }
 
 impl VideoSettings {
@@ -346,6 +348,9 @@ unsafe fn apply_codec_api(mft: &IMFTransform, s: &VideoSettings) {
     // No B-frames → decode order == display order, simple muxing.
     set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
     set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true));
+    // Use the encoder's better (slower) presets: AMD, NVIDIA and Intel map
+    // this to their quality / balanced / speed modes.
+    set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(s.quality_vs_speed));
 }
 
 /// Wrap a GPU texture as an MF sample (zero copy).

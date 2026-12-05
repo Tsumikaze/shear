@@ -63,15 +63,26 @@ impl Quality {
     /// Target video bitrate (bits/s) for an output size and frame rate.
     pub fn bitrate(self, w: u32, h: u32, fps: u32) -> u32 {
         let bits_per_pixel = match self {
-            Self::Low => 0.07,
-            Self::Medium => 0.12,
-            Self::High => 0.20,
-            Self::Ultra => 0.32,
+            Self::Low => 0.08,
+            Self::Medium => 0.14,
+            Self::High => 0.24,
+            Self::Ultra => 0.40,
         };
         // Frame rate scales sub-linearly: higher fps frames are more similar.
-        let eff_fps = 60.0 * (fps as f64 / 60.0).powf(0.6);
+        let eff_fps = 60.0 * (fps as f64 / 60.0).powf(0.7);
         let b = w as f64 * h as f64 * eff_fps * bits_per_pixel;
-        b.clamp(2_000_000.0, 100_000_000.0) as u32
+        b.clamp(2_000_000.0, 150_000_000.0) as u32
+    }
+
+    /// The encoder's quality-vs-speed setting (0 = fastest, 100 = best).
+    /// The GPU's video engine is separate from the one games render on, so
+    /// the slower, better presets don't cost frames in game.
+    pub fn quality_vs_speed(self) -> u32 {
+        match self {
+            Self::Low => 33,
+            Self::Medium => 66,
+            Self::High | Self::Ultra => 100,
+        }
     }
 }
 
@@ -180,6 +191,11 @@ pub struct Config {
     /// (e.g. 240 Hz → 60 fps), like a camera shutter: smooth motion blur
     /// instead of skipped frames.
     pub frame_blend: bool,
+    /// How often frame blending looks at the screen, in fps. 0 = take every
+    /// screen refresh, weighted by how long it was shown. Otherwise the
+    /// screen is sampled this many times a second, evenly (e.g. 240 → four
+    /// looks per 60 fps frame).
+    pub blend_fps: u32,
     /// Index into the list of desktop monitors (see `display::monitors`).
     pub monitor: u32,
     pub system_audio: bool,
@@ -227,6 +243,7 @@ impl Default for Config {
             quality: Quality::High,
             codec: Codec::H264,
             frame_blend: true,
+            blend_fps: 0,
             monitor: 0,
             system_audio: true,
             microphone: false,
@@ -261,6 +278,9 @@ impl Config {
             .map(|mut c| {
                 c.clip_seconds = c.clip_seconds.clamp(5, 600);
                 c.fps = c.fps.clamp(15, 240);
+                if c.blend_fps != 0 {
+                    c.blend_fps = c.blend_fps.clamp(c.fps, 2000);
+                }
                 c
             })
             .unwrap_or_default()
@@ -276,13 +296,13 @@ impl Config {
     /// Settings whose change requires restarting the capture pipeline.
     /// (Mic volume is applied live and isn't part of it.)
     #[allow(clippy::type_complexity)]
-    pub fn capture_key(&self) -> (u32, Resolution, Quality, Codec, bool, u32, bool, bool, Option<String>) {
+    pub fn capture_key(&self) -> (u32, Resolution, Quality, Codec, (bool, u32), u32, bool, bool, Option<String>) {
         (
             self.fps,
             self.resolution,
             self.quality,
             self.codec,
-            self.frame_blend,
+            (self.frame_blend, self.blend_fps),
             self.monitor,
             self.system_audio,
             self.microphone,

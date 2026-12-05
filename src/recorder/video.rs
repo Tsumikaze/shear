@@ -28,6 +28,8 @@ pub struct VideoParams {
     pub quality: Quality,
     pub codec: crate::config::Codec,
     pub frame_blend: bool,
+    /// 0 = every screen refresh, time-weighted; else evenly spaced looks per second.
+    pub blend_fps: u32,
 }
 
 const POOL: usize = 8;
@@ -124,7 +126,9 @@ impl Converter {
                 OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
                 OutputWidth: out_w,
                 OutputHeight: out_h,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                // Better scaling and chroma filtering; the video processor is
+                // fixed-function hardware, so this costs games nothing.
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
             };
             let vpe = gpu.vdev.CreateVideoProcessorEnumerator(&content)?;
             let vp = gpu.vdev.CreateVideoProcessor(&vpe, 0)?;
@@ -441,7 +445,7 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
     let luid = unsafe { m.adapter.GetDesc1().map_err(e("adapter"))?.AdapterLuid };
     let settings = |codec: crate::config::Codec| {
         let bitrate = (p.quality.bitrate(ow, oh, p.fps) as f64 * codec.bitrate_factor()) as u32;
-        VideoSettings { width: ow, height: oh, fps: p.fps, bitrate, codec }
+        VideoSettings { width: ow, height: oh, fps: p.fps, bitrate, codec, quality_vs_speed: p.quality.quality_vs_speed() }
     };
     // HEVC/AV1 need a hardware encoder; if there isn't one, record H.264.
     let mut note = String::new();
@@ -469,6 +473,8 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
     let mut dup = Duplicator::new(m.output.clone(), &gpu.device).map_err(e("start screen capture"))?;
     let mut conv = Converter::new(&gpu, dw, dh, DXGI_FORMAT_B8G8R8A8_UNORM, ow, oh, p.fps, !enc.gpu_input, p.frame_blend).map_err(e("video processor"))?;
     let blending = conv.blend.is_some();
+    // Looks per clip frame for a chosen blend rate (0 = every refresh).
+    let looks = if p.blend_fps > 0 { ((p.blend_fps as f64 / p.fps as f64).round() as u32).max(1) } else { 0 };
 
     let codec = match vs.codec {
         crate::config::Codec::H264 => VideoCodec::H264,
@@ -479,7 +485,11 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
     status.video_ok(&format!(
         "{ow}×{oh} · {} fps{} · {} Mbps · {} {}{note}",
         p.fps,
-        if blending { " blended" } else { "" },
+        match (blending, looks) {
+            (false, _) => String::new(),
+            (true, 0) => " blended".to_string(),
+            (true, n) => format!(" blended from {}", p.fps * n),
+        },
         (bitrate + 500_000) / 1_000_000,
         vs.codec.label(),
         if enc.hardware { "GPU encoder" } else { "CPU encoder" }
@@ -511,37 +521,65 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
     // Capture one frame, convert it, wrap it as an encoder input sample.
     let mut make_input = |pacer: &mut Pacer, conv: &mut Converter| -> std::result::Result<Option<windows::Win32::Media::MediaFoundation::IMFSample>, String> {
         let pts = if conv.blend.is_some() {
-            // Take every desktop frame until this clip frame is due, each
-            // weighted by how long it was on screen within the frame.
             let target = pacer.next_slot();
-            loop {
-                if stop.load(Ordering::Relaxed) {
+            let interval = pacer.interval;
+            // Take desktop frames until `until`. With `weigh`, each image is
+            // added for as long as it was on screen; otherwise it just
+            // replaces the current one.
+            let mut drain = |conv: &mut Converter, until: f64, weigh: bool, shown_since: &mut f64| -> std::result::Result<bool, String> {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    let left = until - pacer.now_ticks();
+                    if left <= 0.0 {
+                        return Ok(true);
+                    }
+                    let asked = Instant::now();
+                    match dup.grab(&gpu.device, ((left / 10_000.0).ceil() as u32).clamp(1, 100))? {
+                        Grab::Frame(t) => {
+                            let now = pacer.now_ticks().min(until);
+                            if weigh {
+                                if let Some((b, _)) = &mut conv.blend {
+                                    b.add(((now - *shown_since) / interval) as f32);
+                                }
+                            }
+                            *shown_since = now;
+                            take(conv, t, &dup)?;
+                        }
+                        // Capture lost and not retried yet: don't spin.
+                        Grab::None if asked.elapsed() < Duration::from_millis(1) => {
+                            std::thread::sleep(Duration::from_millis(((left / 10_000.0) as u64).clamp(1, 4)));
+                        }
+                        Grab::None => {}
+                    }
+                }
+            };
+            if looks == 0 {
+                // Every desktop frame until this clip frame is due, each
+                // weighted by how long it was on screen within the frame.
+                if !drain(conv, target, true, &mut shown_since)? {
                     return Ok(None);
                 }
-                let left = target - pacer.now_ticks();
-                if left <= 0.0 {
-                    break;
+                if let Some((b, _)) = &mut conv.blend {
+                    // The image still showing covers the rest of the frame.
+                    b.add((((target - shown_since) / interval) as f32).max(if b.is_empty() { 1.0 } else { 0.0 }));
                 }
-                let asked = Instant::now();
-                match dup.grab(&gpu.device, ((left / 10_000.0).ceil() as u32).clamp(1, 100))? {
-                    Grab::Frame(t) => {
-                        let now = pacer.now_ticks().min(target);
-                        if let Some((b, _)) = &mut conv.blend {
-                            b.add(((now - shown_since) / pacer.interval) as f32);
-                        }
-                        shown_since = now;
-                        take(conv, t, &dup)?;
+            } else {
+                // A chosen blend rate: look at the screen `looks` times,
+                // evenly spread over the frame, and average what was showing.
+                let begin = target - interval;
+                for k in 1..=looks {
+                    let look = begin + interval * k as f64 / looks as f64;
+                    if !drain(conv, look, false, &mut shown_since)? {
+                        return Ok(None);
                     }
-                    // Capture lost and not retried yet: don't spin.
-                    Grab::None if asked.elapsed() < Duration::from_millis(1) => {
-                        std::thread::sleep(Duration::from_millis(((left / 10_000.0) as u64).clamp(1, 4)));
+                    if let Some((b, _)) = &mut conv.blend {
+                        b.add(1.0 / looks as f32);
                     }
-                    Grab::None => {}
                 }
             }
             if let Some((b, _)) = &mut conv.blend {
-                // The image still showing covers the rest of the frame.
-                b.add((((target - shown_since) / pacer.interval) as f32).max(if b.is_empty() { 1.0 } else { 0.0 }));
                 b.resolve();
             }
             shown_since = target;

@@ -124,7 +124,7 @@ impl Pipeline {
         let mut threads = Vec::new();
         {
             let (stop, buf, status) = (stop.clone(), buf.clone(), status.clone());
-            let p = video::VideoParams { monitor: cfg.monitor, fps: cfg.fps, resolution: cfg.resolution, quality: cfg.quality, codec: cfg.codec, frame_blend: cfg.frame_blend };
+            let p = video::VideoParams { monitor: cfg.monitor, fps: cfg.fps, resolution: cfg.resolution, quality: cfg.quality, codec: cfg.codec, frame_blend: cfg.frame_blend, blend_fps: cfg.blend_fps };
             threads.push(
                 std::thread::Builder::new()
                     .name("video".into())

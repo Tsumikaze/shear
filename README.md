@@ -58,8 +58,8 @@ notifications on. Hover the tray icon to see the recorder's state.
 - **Clip length**: 15 s – 5 min
 - **Monitor**: which screen to record
 - **Resolution**: Native, 1440p, 1080p, 720p (downscaling happens on the GPU)
-- **Frame rate**: 30, 60, 120, 144
-- **Frame blending** (on by default): on a monitor faster than the clip (e.g. 240 Hz into 60 fps), every refresh is blended into the clip's frames for smooth motion blur
+- **Frame rate**: 30, 60, 120, 144, 240, or any custom rate from 15 to 240
+- **Frame blending** (on by default): on a monitor faster than the clip (e.g. 240 Hz into 60 fps), every refresh is blended into the clip's frames for smooth motion blur. *Blend from* sets how often the screen is sampled: every refresh, or a fixed rate you choose (e.g. 240 fps = four samples per 60 fps frame)
 - **Codec**: H.264 (plays everywhere), HEVC or AV1 (about 35 % smaller; needs a GPU that encodes them, else H.264 is used)
 - **Quality**: Low / Medium / High / Ultra. The page shows the bitrate and how much RAM the buffer uses.
 - **Audio**: system audio and/or microphone. With both on, clips get the mix plus separate *Game* and *Microphone* tracks. Pick which mic, set its volume, and watch the live level meter to check it works
@@ -85,7 +85,7 @@ Hotkey ─► copy buffer ─► MP4 (no re-encoding, ~50 ms for a 30 s clip)
 - Nothing is written to disk until you save, so there's no constant disk activity.
 - The background recorder has no UI framework loaded. The window is a separate
   process that only exists while it's open.
-- RAM use is roughly `bitrate × clip length` (about 180 MB for 30 s of 1440p60 on *High*). The sidebar shows the real number.
+- RAM use is roughly `bitrate × clip length` (about 210 MB for 30 s of 1440p60 on *High*). The sidebar shows the real number.
 
 ## Updating
 

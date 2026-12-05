@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0
+
+- **Better picture quality:**
+  - The GPU's video processor, which scales the screen and converts its colours for
+    the encoder, now runs in its quality mode instead of its speed mode, so text and
+    edges come out sharper and colours bleed less.
+  - The encoder uses its better presets: *High* and *Ultra* ask for the best quality,
+    *Medium* for balanced. These run on the GPU's separate video engine, not on the
+    part that renders your game.
+  - Higher bitrates on every quality level, about 20–25 % more (1440p60 *High* is now
+    ~53 Mbps), and up to 150 Mbps.
+- **Custom frame rate:** pick 30, 60, 120, 144 or 240 fps, or type any rate from 15 to
+  240.
+- **Choose the frame blending rate** (Settings → Video → *Blend from*):
+  - *Every refresh* (the default) blends each screen refresh, weighted by how long it
+    was shown.
+  - Or pick 2× or 4× the clip's frame rate, or type any rate up to 2000 fps. The
+    screen is then sampled that often, evenly spread over each frame, and the samples
+    are averaged.
+  - The sidebar shows the rate in use, e.g. "60 fps blended from 240".
+
 ## 0.7.0
 
 - **Clicking a clip opens it in Shear's editor** and starts playing it, instead of
