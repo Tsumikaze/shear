@@ -620,7 +620,8 @@ impl App {
             }
             if let Some(p) = shrink_progress {
                 ui.add(egui::ProgressBar::new(p).desired_width(90.0).desired_height(6.0));
-                ui.label(RichText::new("Shrinking").size(12.0).color(TEXT_DIM));
+                let what = if self.shrink_limits.get(&path) == Some(&0) { "Exporting for X" } else { "Shrinking" };
+                ui.label(RichText::new(what).size(12.0).color(TEXT_DIM));
             }
         });
 
@@ -691,6 +692,15 @@ impl App {
                 self.page = Page::Editor;
             }
             ClipAction::External(p) => win::open_path(&p),
+            ClipAction::ExportX(p) => {
+                if !self.shrinking.contains_key(&p) {
+                    self.shrinking.insert(p.clone(), 0.0);
+                    // A limit of 0 marks an X export (see pump_jobs).
+                    self.shrink_limits.insert(p.clone(), 0);
+                    media::export_x(p, self.shrink_tx.clone(), self.ctx.clone());
+                    self.toast("Exporting for X…");
+                }
+            }
             ClipAction::Shrink(p, mb) => {
                 if !self.shrinking.contains_key(&p) {
                     self.shrinking.insert(p.clone(), 0.0);
@@ -1275,6 +1285,26 @@ impl App {
                 ShrinkUpdate::Done(p, r) => {
                     self.shrinking.remove(&p);
                     let mb = self.shrink_limits.remove(&p).unwrap_or(self.cfg.discord_limit_mb);
+                    if mb == 0 {
+                        // "Export for X" finished.
+                        match r {
+                            Ok(out) => {
+                                let long = crate::clipfile::quick_info(&out).is_some_and(|q| q.duration > 140.0);
+                                let copied = win::copy_files_to_clipboard(&[&out]);
+                                let mut msg = format!("Saved for X: {}", out.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+                                if copied {
+                                    msg.push_str(" (copied, paste it into your post)");
+                                }
+                                if long {
+                                    msg.push_str(". Note: X allows 2:20 without Premium");
+                                }
+                                self.toast(msg);
+                            }
+                            Err(e) => self.toast(format!("Couldn't export for X: {e}")),
+                        }
+                        self.lib.scan(&self.cfg.clips_dir);
+                        continue;
+                    }
                     let want_copy = self.copy_when_shrunk.remove(&p) || self.cfg.copy_after_shrink;
                     match r {
                         Ok(out) => {
@@ -1531,6 +1561,9 @@ fn clip_menu(ui: &mut egui::Ui, path: &std::path::Path, favorite: bool, limit_mb
             }
         }
     });
+    if ui.button("Export for X / Twitter").on_hover_text("Saves an H.264 copy next to the clip (X doesn't accept AV1)").clicked() {
+        act = Some(ClipAction::ExportX(p()));
+    }
     if ui.button(if favorite { "Remove from favourites" } else { "Add to favourites" }).clicked() {
         act = Some(ClipAction::Favorite(p(), !favorite));
     }
@@ -1583,6 +1616,8 @@ enum ClipAction {
     /// Open in Windows' default video player.
     External(PathBuf),
     Shrink(PathBuf, u32),
+    /// H.264 copy that X / Twitter accepts.
+    ExportX(PathBuf),
     Favorite(PathBuf, bool),
     Copy(PathBuf),
     CopyOriginal(PathBuf),
