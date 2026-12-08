@@ -69,25 +69,163 @@ pub(super) fn windows_decodes_hevc() -> bool {
     })
 }
 
-/// The source reader stream to play: the clip's enabled audio track (Shear's
-/// "Game + Microphone" mix), not the separate game or mic track.
-pub(super) fn main_audio_stream(reader: &IMFSourceReader, path: &Path) -> u32 {
-    let mut audio = Vec::new();
-    for i in 0..32u32 {
-        let Ok(t) = (unsafe { reader.GetNativeMediaType(i, 0) }) else { break };
-        if unsafe { t.GetMajorType() }.is_ok_and(|m| m == MFMediaType_Audio) {
-            audio.push(i);
+// ============================================================== audio ===
+
+/// One audio track decoded to 32-bit float stereo, frame by frame, using
+/// Windows' AAC decoder directly on the track's AAC frames (read by
+/// `clipfile`), so the editor always gets exactly the track it asks for.
+pub(super) struct TrackAudio {
+    pub rate: u32,
+    track: crate::clipfile::AudioTrackData,
+    file: std::fs::File,
+    mft: IMFTransform,
+    channels: usize,
+    out_size: u32,
+    /// Output is 32-bit float (else 16-bit PCM).
+    float: bool,
+    /// Next AAC frame to decode.
+    next: usize,
+}
+
+impl TrackAudio {
+    /// The clip's main track: the enabled one (Shear's "Game + Microphone"), else the first.
+    pub fn main(path: &Path) -> std::result::Result<Self, String> {
+        let tracks = crate::clipfile::audio_track_data(path)?;
+        let i = tracks.iter().position(|t| t.enabled).unwrap_or(0);
+        let track = tracks.into_iter().nth(i).ok_or("clip has no AAC audio")?;
+        crate::log::write(&format!("playback audio: track {i} '{}', {} Hz", track.name, track.sample_rate));
+        Self::open(path, track)
+    }
+
+    pub fn open(path: &Path, track: crate::clipfile::AudioTrackData) -> std::result::Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let (mft, channels, out_size, float) = unsafe { Self::decoder(&track) }.map_err(|e| format!("AAC decoder: {e}"))?;
+        Ok(Self { rate: track.sample_rate, track, file, mft, channels, out_size, float, next: 0 })
+    }
+
+    unsafe fn decoder(t: &crate::clipfile::AudioTrackData) -> Result<(IMFTransform, usize, u32, bool)> {
+        let mft: IMFTransform = CoCreateInstance(&CLSID_MSAACDecMFT, None, CLSCTX_INPROC_SERVER)?;
+        let inp = MFCreateMediaType()?;
+        inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        inp.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+        inp.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, t.sample_rate)?;
+        inp.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, t.channels)?;
+        inp.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // raw AAC frames
+        // HEAACWAVEINFO after WAVEFORMATEX: payload type, profile, struct type,
+        // reserved (12 bytes), then the AudioSpecificConfig.
+        let mut ud = vec![0u8, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        ud.extend_from_slice(&t.asc);
+        inp.SetBlob(&MF_MT_USER_DATA, &ud)?;
+        mft.SetInputType(0, &inp, 0)?;
+        // Float output if offered, else 16-bit PCM.
+        let mut chosen = None;
+        for i in 0..16 {
+            let Ok(o) = mft.GetOutputAvailableType(0, i) else { break };
+            let sub = o.GetGUID(&MF_MT_SUBTYPE)?;
+            if sub == MFAudioFormat_Float {
+                chosen = Some(o);
+                break;
+            }
+            if chosen.is_none() && sub == MFAudioFormat_PCM && o.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0) == 16 {
+                chosen = Some(o);
+            }
+        }
+        let out = chosen.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        mft.SetOutputType(0, &out, 0)?;
+        let channels = out.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(t.channels).max(1) as usize;
+        let float = out.GetGUID(&MF_MT_SUBTYPE)? == MFAudioFormat_Float;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        let info = mft.GetOutputStreamInfo(0)?;
+        Ok((mft, channels, info.cbSize.max(1024 * 8 * 8), float))
+    }
+
+    /// Continue from the AAC frame holding `t` seconds. Returns where that frame starts.
+    pub fn seek(&mut self, t: f64) -> f64 {
+        let s = &self.track.samples;
+        let i = s.iter().rposition(|x| x.time <= t + 1e-9).unwrap_or(0);
+        // One frame earlier primes the decoder (AAC frames overlap).
+        self.next = i.saturating_sub(1);
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
+        s.get(self.next).map(|x| x.time).unwrap_or(0.0)
+    }
+
+    /// Decode the next AAC frame into interleaved stereo floats (appended).
+    /// Returns the frame's start time, or None at the end of the track.
+    pub fn decode_next(&mut self, out: &mut Vec<f32>) -> Option<f64> {
+        use std::io::{Read, Seek, SeekFrom};
+        let s = *self.track.samples.get(self.next)?;
+        self.next += 1;
+        let mut data = vec![0u8; s.size as usize];
+        if self.file.seek(SeekFrom::Start(s.offset)).is_err() || self.file.read_exact(&mut data).is_err() {
+            return Some(s.time);
+        }
+        unsafe {
+            let ok = (|| -> Result<()> {
+                let buf = MFCreateMemoryBuffer(data.len() as u32)?;
+                let mut p = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None)?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(data.len() as u32)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buf)?;
+                sample.SetSampleTime((s.time * 1e7) as i64)?;
+                self.mft.ProcessInput(0, &sample, 0)?;
+                self.drain(out)
+            })();
+            if let Err(e) = ok {
+                crate::log::write(&format!("AAC decode: {e}"));
+            }
+        }
+        Some(s.time)
+    }
+
+    unsafe fn drain(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        let (float, size) = (self.float, self.out_size);
+        loop {
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
+            let mut o = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: std::mem::ManuallyDrop::new(Some(sample)),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let r = self.mft.ProcessOutput(0, &mut o, &mut status);
+            let sample = std::mem::ManuallyDrop::take(&mut o[0].pSample);
+            drop(std::mem::ManuallyDrop::take(&mut o[0].pEvents));
+            match r {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) => return Err(e),
+            }
+            let Some(sample) = sample else { return Ok(()) };
+            let buf = sample.ConvertToContiguousBuffer()?;
+            let mut p = std::ptr::null_mut();
+            let mut len = 0u32;
+            buf.Lock(&mut p, None, Some(&mut len))?;
+            let ch = self.channels;
+            if float {
+                let d = std::slice::from_raw_parts(p as *const f32, len as usize / 4);
+                for f in d.chunks_exact(ch) {
+                    let (l, r) = if ch == 1 { (f[0], f[0]) } else { (f[0], f[1]) };
+                    out.push(l);
+                    out.push(r);
+                }
+            } else {
+                let d = std::slice::from_raw_parts(p as *const i16, len as usize / 2);
+                for f in d.chunks_exact(ch) {
+                    let (l, r) = if ch == 1 { (f[0], f[0]) } else { (f[0], f[1]) };
+                    out.push(l as f32 / 32768.0);
+                    out.push(r as f32 / 32768.0);
+                }
+            }
+            let _ = buf.Unlock();
         }
     }
-    let tracks = crate::clipfile::audio_tracks(path).unwrap_or_default();
-    let pick = if tracks.len() == audio.len() { tracks.iter().position(|t| t.1).unwrap_or(0) } else { 0 };
-    let stream = audio.get(pick).copied().unwrap_or(FIRST_AUDIO);
-    crate::log::write(&format!(
-        "playback audio: stream {stream} ({}), {} audio stream(s)",
-        tracks.get(pick).map(|t| t.0.as_str()).unwrap_or("first"),
-        audio.len()
-    ));
-    stream
 }
 
 /// Use Shear's own HEVC decoder for this clip?

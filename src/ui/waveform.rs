@@ -1,13 +1,11 @@
 //! Audio waveforms for the editor: every audio track of a clip is decoded on
 //! a worker thread into peak and loudness (RMS) values, 100 per second, and
 //! drawn as one line per track under the timeline.
-use super::media::{mf_thread_init, ALL_STREAMS};
+use super::media::{mf_thread_init, TrackAudio};
 use crate::clipfile;
 use eframe::egui::{self, Color32, Rect};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use windows::core::{Result, GUID};
-use windows::Win32::Media::MediaFoundation::*;
 
 /// Values per second of audio.
 pub const RES: f64 = 100.0;
@@ -30,7 +28,7 @@ impl Waveforms {
             .name("waveform".into())
             .spawn(move || {
                 mf_thread_init();
-                let lanes = unsafe { decode(&path) }.unwrap_or_else(|e| {
+                let lanes = decode(&path).unwrap_or_else(|e| {
                     crate::log::write(&format!("waveform: {e}"));
                     Vec::new()
                 });
@@ -53,18 +51,19 @@ impl Waveforms {
 /// Which tracks get a line, and what they're called. Shear's clips with
 /// separate tracks hold the mix (enabled) plus game and microphone (disabled):
 /// those two are shown, since the mix is just their sum.
-fn lane_names(path: &Path, count: usize) -> Vec<Option<String>> {
-    let tracks = clipfile::audio_tracks(path).unwrap_or_default();
-    let parts = tracks.len() == count && count > 1 && tracks.iter().filter(|t| t.1).count() == 1;
-    (0..count)
-        .map(|i| {
-            let (name, enabled) = tracks.get(i).cloned().unwrap_or_default();
-            if parts && enabled {
+fn lane_names(tracks: &[(String, bool)]) -> Vec<Option<String>> {
+    let count = tracks.len();
+    let parts = count > 1 && tracks.iter().filter(|t| t.1).count() == 1;
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(i, (name, enabled))| {
+            if parts && *enabled {
                 return None;
             }
-            let generic = name.is_empty() || name.eq_ignore_ascii_case("SoundHandler") || name.contains("Handler");
+            let generic = name.is_empty() || name.contains("Handler");
             Some(match (generic, count) {
-                (false, _) => name,
+                (false, _) => name.clone(),
                 (true, 1) => "Audio".into(),
                 (true, _) => format!("Audio {}", i + 1),
             })
@@ -72,93 +71,42 @@ fn lane_names(path: &Path, count: usize) -> Vec<Option<String>> {
         .collect()
 }
 
-unsafe fn decode(path: &Path) -> Result<Vec<Lane>> {
-    let reader = MFCreateSourceReaderFromURL(&windows::core::HSTRING::from(path.as_os_str()), None)?;
-    reader.SetStreamSelection(ALL_STREAMS, false)?;
-    // Stream indices of the audio tracks, in file order.
-    let mut streams = Vec::new();
-    for i in 0..32u32 {
-        let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
-        if t.GetMajorType()? == MFMediaType_Audio {
-            streams.push(i);
-        }
-    }
-    let names = lane_names(path, streams.len());
-    // (stream index, lane index, channels, rate, accumulators)
-    struct Acc {
-        stream: u32,
-        lane: usize,
-        channels: usize,
-        rate: f64,
-        peak: Vec<f32>,
-        sq: Vec<f64>,
-        n: Vec<u32>,
-    }
-    let mut accs = Vec::new();
+/// Decode every shown track straight from the MP4 (exactly that track's AAC
+/// frames) into peak / loudness values.
+fn decode(path: &Path) -> std::result::Result<Vec<Lane>, String> {
+    let tracks = clipfile::audio_track_data(path)?;
+    let names = lane_names(&tracks.iter().map(|t| (t.name.clone(), t.enabled)).collect::<Vec<_>>());
     let mut lanes = Vec::new();
-    for (k, &s) in streams.iter().enumerate() {
-        let Some(name) = names[k].clone() else { continue };
-        let t = MFCreateMediaType()?;
-        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-        t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
-        if reader.SetCurrentMediaType(s, None, &t).is_err() {
-            continue;
-        }
-        reader.SetStreamSelection(s, true)?;
-        let cur = reader.GetCurrentMediaType(s)?;
-        let channels = cur.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).max(1) as usize;
-        let rate = cur.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48_000).max(1) as f64;
-        accs.push(Acc { stream: s, lane: lanes.len(), channels, rate, peak: Vec::new(), sq: Vec::new(), n: Vec::new() });
-        lanes.push(Lane { name, values: Vec::new() });
-    }
-    if accs.is_empty() {
-        return Ok(lanes);
-    }
-    reader.SetCurrentPosition(&GUID::zeroed(), &windows::core::PROPVARIANT::from(0i64))?;
-
-    let mut open = accs.len();
-    while open > 0 {
-        let mut idx = 0u32;
-        let mut flags = 0u32;
-        let mut ts = 0i64;
-        let mut sample = None;
-        reader.ReadSample(MF_SOURCE_READER_ANY_STREAM.0 as u32, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
-        let Some(acc) = accs.iter_mut().find(|a| a.stream == idx) else { continue };
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-            reader.SetStreamSelection(idx, false)?;
-            open -= 1;
-            continue;
-        }
-        let Some(s) = sample else { continue };
-        let buf = s.ConvertToContiguousBuffer()?;
-        let mut p = std::ptr::null_mut();
-        let mut len = 0u32;
-        buf.Lock(&mut p, None, Some(&mut len))?;
-        let data = std::slice::from_raw_parts(p as *const f32, len as usize / 4);
-        let start = ts as f64 / 1e7;
-        for (f, frame) in data.chunks_exact(acc.channels).enumerate() {
-            let b = ((start + f as f64 / acc.rate) * RES).max(0.0) as usize;
-            if b >= acc.peak.len() {
-                acc.peak.resize(b + 1, 0.0);
-                acc.sq.resize(b + 1, 0.0);
-                acc.n.resize(b + 1, 0);
+    for (track, name) in tracks.into_iter().zip(names) {
+        let Some(name) = name else { continue };
+        let mut audio = match TrackAudio::open(path, track) {
+            Ok(a) => a,
+            Err(e) => {
+                crate::log::write(&format!("waveform '{name}': {e}"));
+                continue;
             }
-            for &v in frame {
-                let a = v.abs();
-                acc.peak[b] = acc.peak[b].max(a);
-                acc.sq[b] += (v * v) as f64;
+        };
+        let rate = audio.rate.max(1) as f64;
+        let per = (rate / RES).max(1.0) as usize; // stereo frames per value
+        let mut values = Vec::new();
+        let mut pcm: Vec<f32> = Vec::new();
+        let (mut peak, mut sq, mut n) = (0f32, 0f64, 0usize);
+        let mut done = false;
+        while !done {
+            pcm.clear();
+            done = audio.decode_next(&mut pcm).is_none();
+            for f in pcm.chunks_exact(2) {
+                let a = f[0].abs().max(f[1].abs());
+                peak = peak.max(a);
+                sq += (f[0] * f[0] + f[1] * f[1]) as f64 / 2.0;
+                n += 1;
+                if n == per {
+                    values.push((peak.min(1.0), ((sq / n as f64).sqrt() as f32).min(1.0)));
+                    (peak, sq, n) = (0.0, 0.0, 0);
+                }
             }
-            acc.n[b] += acc.channels as u32;
         }
-        let _ = buf.Unlock();
-    }
-    for a in accs {
-        lanes[a.lane].values = a
-            .peak
-            .iter()
-            .zip(a.sq.iter().zip(&a.n))
-            .map(|(&p, (&sq, &n))| (p.min(1.0), if n > 0 { ((sq / n as f64).sqrt() as f32).min(1.0) } else { 0.0 }))
-            .collect();
+        lanes.push(Lane { name, values });
     }
     Ok(lanes)
 }

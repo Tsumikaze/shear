@@ -246,24 +246,19 @@ unsafe fn to_image(sample: &IMFSample, w: usize, h: usize) -> Result<egui::Color
     Ok(egui::ColorImage::from_rgba_unmultiplied([w, h], &px))
 }
 
-const RATE: u32 = 48_000;
-
 unsafe fn audio_loop(path: &Path, from: f64, until: Option<f64>, t0: Instant, stop: &AtomicBool) -> Result<()> {
-    // Decoder side: 48 kHz stereo float, whatever the clip contains.
-    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
-    reader.SetStreamSelection(ALL_STREAMS, false)?;
-    let stream = super::media::main_audio_stream(&reader, path);
-    reader.SetStreamSelection(stream, true)?;
-    let t = MFCreateMediaType()?;
-    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-    t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
-    t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
-    t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-    t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
-    t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 8)?;
-    t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 8)?;
-    reader.SetCurrentMediaType(stream, None, &t)?;
-    seek(&reader, from)?;
+    // Decoder side: the clip's main AAC track, decoded by us frame by frame
+    // (not through Windows' MP4 reader, which can pick the wrong track).
+    let mut track = match super::media::TrackAudio::main(path) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::log::write(&format!("playback audio: {e}"));
+            return Ok(()); // no sound to play
+        }
+    };
+    let rate = track.rate;
+    let first = track.seek(from);
+    let mut skip = (((from - first) * rate as f64).max(0.0) as usize) * 2;
 
     // Speaker side: WASAPI converts our format to the device's.
     let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -272,8 +267,8 @@ unsafe fn audio_loop(path: &Path, from: f64, until: Option<f64>, t0: Instant, st
     let wfx = WAVEFORMATEX {
         wFormatTag: 3, // IEEE float
         nChannels: 2,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 8,
+        nSamplesPerSec: rate,
+        nAvgBytesPerSec: rate * 8,
         nBlockAlign: 8,
         wBitsPerSample: 32,
         cbSize: 0,
@@ -289,7 +284,7 @@ unsafe fn audio_loop(path: &Path, from: f64, until: Option<f64>, t0: Instant, st
     let render: IAudioRenderClient = client.GetService()?;
     let capacity = client.GetBufferSize()?;
 
-    let until_frame = until.map(|u| ((u - from).max(0.0) * RATE as f64) as u64);
+    let until_frame = until.map(|u| ((u - from).max(0.0) * rate as f64) as u64);
     let mut written: u64 = 0;
     let mut pending: Vec<f32> = Vec::new(); // interleaved stereo
     let mut ended = false;
@@ -298,25 +293,18 @@ unsafe fn audio_loop(path: &Path, from: f64, until: Option<f64>, t0: Instant, st
     while !stop.load(Ordering::Relaxed) {
         // Keep ~a buffer's worth of decoded audio ready.
         while !ended && pending.len() < (capacity as usize) * 2 {
-            let mut flags = 0u32;
-            let mut ts = 0i64;
-            let mut sample = None;
-            reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                ended = true;
-                break;
+            let before = pending.len();
+            match track.decode_next(&mut pending) {
+                None => ended = true,
+                Some(_) => {
+                    // Drop what lies before `from` (we started a frame early).
+                    if skip > 0 {
+                        let n = skip.min(pending.len() - before);
+                        pending.drain(before..before + n);
+                        skip -= n;
+                    }
+                }
             }
-            let Some(s) = sample else { continue };
-            let buf = s.ConvertToContiguousBuffer()?;
-            let mut p = std::ptr::null_mut();
-            let mut len = 0u32;
-            buf.Lock(&mut p, None, Some(&mut len))?;
-            let data = std::slice::from_raw_parts(p as *const f32, len as usize / 4);
-            // Skip what lies before `from` (the seek lands a little early).
-            let start_t = ts as f64 / 1e7;
-            let skip = (((from - start_t) * RATE as f64).max(0.0) as usize * 2).min(data.len());
-            pending.extend_from_slice(&data[skip..]);
-            let _ = buf.Unlock();
         }
         let padding = client.GetCurrentPadding()?;
         let mut n = (capacity - padding) as usize;

@@ -222,22 +222,6 @@ fn track_name(mdia: &[u8]) -> String {
     String::from_utf8_lossy(name).trim_end_matches('\0').trim().to_string()
 }
 
-/// Audio tracks of a clip, in file order: name and whether players use it by
-/// default. Shear's clips with separate tracks have "Game + Microphone"
-/// (enabled), "Game" and "Microphone".
-pub fn audio_tracks(path: &Path) -> Option<Vec<(String, bool)>> {
-    let tracks = read_tracks(&mut File::open(path).ok()?).ok()?;
-    Some(
-        tracks
-            .into_iter()
-            .filter_map(|t| match t.kind {
-                Kind::Audio { enabled, name, .. } => Some((name, enabled)),
-                _ => None,
-            })
-            .collect(),
-    )
-}
-
 fn parse_track(trak: &[u8]) -> Option<SrcTrack> {
     let mdia = child(trak, b"mdia")?;
     let mdhd = child(mdia, b"mdhd")?;
@@ -407,6 +391,115 @@ impl VideoTrackData {
     pub fn keyframe_before(&self, t: f64) -> usize {
         self.samples.iter().enumerate().filter(|(_, s)| s.key && s.time <= t + 1e-6).map(|(i, _)| i).last().unwrap_or(0)
     }
+}
+
+/// One AAC frame inside the file.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioSample {
+    /// Start time in seconds.
+    pub time: f64,
+    pub offset: u64,
+    pub size: u32,
+}
+
+/// An AAC audio track, read straight from the MP4 (so the editor plays and
+/// draws exactly this track, whatever Windows' MP4 reader makes of
+/// alternate tracks).
+pub struct AudioTrackData {
+    /// `hdlr` name: "Game + Microphone", "Game", "Microphone", ...
+    pub name: String,
+    /// Players use it by default (Shear's mix).
+    pub enabled: bool,
+    pub sample_rate: u32,
+    pub channels: u32,
+    /// AudioSpecificConfig from `esds`.
+    pub asc: Vec<u8>,
+    pub samples: Vec<AudioSample>,
+}
+
+/// The AudioSpecificConfig inside an `esds` box body (after version/flags).
+fn esds_asc(esds: &[u8]) -> Option<Vec<u8>> {
+    // Walk MPEG-4 descriptors: tag, variable-length size, body.
+    fn walk(b: &[u8]) -> Option<Vec<u8>> {
+        let mut i = 0;
+        while i < b.len() {
+            let tag = b[i];
+            i += 1;
+            let mut len = 0usize;
+            for _ in 0..4 {
+                let c = *b.get(i)?;
+                i += 1;
+                len = (len << 7) | (c & 0x7F) as usize;
+                if c & 0x80 == 0 {
+                    break;
+                }
+            }
+            let body = b.get(i..(i + len).min(b.len()))?;
+            match tag {
+                0x05 => return Some(body.to_vec()),
+                // ES_Descriptor: ES_ID(2), flags(1) [+ optional fields].
+                0x03 => {
+                    let flags = *body.get(2)?;
+                    let mut j = 3;
+                    if flags & 0x80 != 0 {
+                        j += 2;
+                    }
+                    if flags & 0x40 != 0 {
+                        j += 1 + *body.get(j)? as usize;
+                    }
+                    if flags & 0x20 != 0 {
+                        j += 2;
+                    }
+                    if let Some(r) = walk(body.get(j..)?) {
+                        return Some(r);
+                    }
+                }
+                // DecoderConfigDescriptor: 13 bytes of fields, then DecoderSpecificInfo.
+                0x04 => {
+                    if let Some(r) = walk(body.get(13..)?) {
+                        return Some(r);
+                    }
+                }
+                _ => {}
+            }
+            i += len;
+        }
+        None
+    }
+    walk(esds.get(4..)?)
+}
+
+/// Every AAC audio track of a clip, in file order.
+pub fn audio_track_data(path: &Path) -> Result<Vec<AudioTrackData>> {
+    let mut f = io("open clip", File::open(path))?;
+    let tracks = read_tracks(&mut f)?;
+    let mut out = Vec::new();
+    for t in &tracks {
+        let Kind::Audio { enabled, name, .. } = &t.kind else { continue };
+        let stsd = child(&t.stsd, b"stsd").unwrap_or(&t.stsd[8..]);
+        let Some(entry) = stsd.get(8..) else { continue };
+        if entry.get(4..8) != Some(&b"mp4a"[..]) {
+            continue; // not AAC
+        }
+        let size = u32::from_be_bytes(entry[..4].try_into().unwrap()) as usize;
+        let body = &entry[8..size.min(entry.len())];
+        // AudioSampleEntry: reserved(6) dref(2) reserved(8) channels(2) bits(2) pre(2) res(2) rate(4), then boxes.
+        let channels = body.get(16..18).map(|b| u16::from_be_bytes([b[0], b[1]]) as u32).unwrap_or(2);
+        let rate = body.get(24..26).map(|b| u16::from_be_bytes([b[0], b[1]]) as u32).unwrap_or(48_000);
+        let Some(asc) = body.get(28..).and_then(|b| child(b, b"esds")).and_then(esds_asc) else { continue };
+        let samples = (0..t.dts.len())
+            .map(|i| AudioSample { time: t.dts[i] as f64 / t.timescale.max(1) as f64, offset: t.offsets[i], size: t.sizes[i] })
+            .collect();
+        out.push(AudioTrackData {
+            name: name.clone(),
+            enabled: *enabled,
+            sample_rate: if rate == 0 { t.timescale } else { rate },
+            channels: channels.max(1),
+            asc,
+            samples,
+        });
+    }
+    Ok(out)
 }
 
 /// The video track's frames and codec configuration (for Shear's own decoder).
