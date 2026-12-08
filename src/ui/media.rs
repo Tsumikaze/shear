@@ -69,6 +69,27 @@ pub(super) fn windows_decodes_hevc() -> bool {
     })
 }
 
+/// The source reader stream to play: the clip's enabled audio track (Shear's
+/// "Game + Microphone" mix), not the separate game or mic track.
+pub(super) fn main_audio_stream(reader: &IMFSourceReader, path: &Path) -> u32 {
+    let mut audio = Vec::new();
+    for i in 0..32u32 {
+        let Ok(t) = (unsafe { reader.GetNativeMediaType(i, 0) }) else { break };
+        if unsafe { t.GetMajorType() }.is_ok_and(|m| m == MFMediaType_Audio) {
+            audio.push(i);
+        }
+    }
+    let tracks = crate::clipfile::audio_tracks(path).unwrap_or_default();
+    let pick = if tracks.len() == audio.len() { tracks.iter().position(|t| t.1).unwrap_or(0) } else { 0 };
+    let stream = audio.get(pick).copied().unwrap_or(FIRST_AUDIO);
+    crate::log::write(&format!(
+        "playback audio: stream {stream} ({}), {} audio stream(s)",
+        tracks.get(pick).map(|t| t.0.as_str()).unwrap_or("first"),
+        audio.len()
+    ));
+    stream
+}
+
 /// Use Shear's own HEVC decoder for this clip?
 pub(super) fn use_own_hevc(path: &Path) -> bool {
     crate::hevc::is_hevc(path) && !windows_decodes_hevc()

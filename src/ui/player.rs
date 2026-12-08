@@ -4,7 +4,7 @@
 //! Two threads share one start time: the video thread shows each frame when
 //! it is due (dropping frames if decoding falls behind), the audio thread
 //! keeps the WASAPI buffer filled. Both stop at `until` or when dropped.
-use super::media::{attrs, mf_thread_init, pack, unpack, ALL_STREAMS, FIRST_AUDIO, FIRST_VIDEO};
+use super::media::{attrs, mf_thread_init, pack, unpack, ALL_STREAMS, FIRST_VIDEO};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,7 +252,8 @@ unsafe fn audio_loop(path: &Path, from: f64, until: Option<f64>, t0: Instant, st
     // Decoder side: 48 kHz stereo float, whatever the clip contains.
     let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
     reader.SetStreamSelection(ALL_STREAMS, false)?;
-    reader.SetStreamSelection(FIRST_AUDIO, true)?;
+    let stream = super::media::main_audio_stream(&reader, path);
+    reader.SetStreamSelection(stream, true)?;
     let t = MFCreateMediaType()?;
     t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     t.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
@@ -261,7 +262,7 @@ unsafe fn audio_loop(path: &Path, from: f64, until: Option<f64>, t0: Instant, st
     t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)?;
     t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 8)?;
     t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 8)?;
-    reader.SetCurrentMediaType(FIRST_AUDIO, None, &t)?;
+    reader.SetCurrentMediaType(stream, None, &t)?;
     seek(&reader, from)?;
 
     // Speaker side: WASAPI converts our format to the device's.
@@ -300,7 +301,7 @@ unsafe fn audio_loop(path: &Path, from: f64, until: Option<f64>, t0: Instant, st
             let mut flags = 0u32;
             let mut ts = 0i64;
             let mut sample = None;
-            reader.ReadSample(FIRST_AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 ended = true;
                 break;
