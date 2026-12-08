@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.4
+
+- **Lighter built-in HEVC decoding**, so the window stops freezing on HEVC clips:
+  playback runs at up to 1280 px and previews at up to 1920 px, with fewer threads
+  at lower priority. Shear decodes HEVC on the CPU, so 1440p playback can still
+  stutter.
+- **Correction:** Microsoft's HEVC extension is paid in most regions, not free as
+  0.9.2's link said. The editor now says so and recommends **recording in AV1**
+  (Settings → Video → Codec). AV1 files are smaller, Discord plays them, and they
+  play smoothly on your GPU everywhere in Windows with Microsoft's free AV1 extension,
+  which the editor links to.
+
 ## 0.9.3
 
 - **No more freezing when opening HEVC clips.** The built-in HEVC decoder started too

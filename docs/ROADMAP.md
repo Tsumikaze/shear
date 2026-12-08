@@ -8,7 +8,7 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 
 | | |
 | --- | --- |
-| Latest release | **v0.9.3** (2026-12-08) |
+| Latest release | **v0.9.4** (2026-12-08) |
 | Builds | Every push is built and tested on Windows by GitHub Actions ([build](https://github.com/Tsumikaze/shear/actions/workflows/build.yml)); a new version number publishes a release automatically |
 | Tested on real Windows | **In review.** The main features are confirmed working with v0.3.2 on the developer's PC (i7-12700K, RX 9070 XT, Windows 10); the less critical checks are still open in [#1](https://github.com/Tsumikaze/shear/issues/1) |
 
@@ -41,6 +41,9 @@ tracked in [#1](https://github.com/Tsumikaze/shear/issues/1), which stays open u
 the owner has gone through them.
 
 ## Done
+
+### v0.9.4
+- [x] Lighter built-in HEVC decoding; recommend AV1 (free Windows extension) over HEVC (paid)
 
 ### v0.9.3
 - [x] Built-in HEVC decoding no longer freezes the window (fewer threads, lower priority)
@@ -127,6 +130,8 @@ Nothing scheduled. Pick from the ideas below, or open an issue.
 - Frame blending is new and not yet checked on real hardware. If its shaders can't be
   compiled on a PC, Shear logs it and records without blending.
 - HDR desktops may look washed out.
+- Smooth HEVC playback needs Microsoft's paid HEVC extension; without it, Shear decodes
+  HEVC on the CPU, which can stutter at 1440p. AV1 (free extension) is the better choice.
 - AV1/HEVC clips need Microsoft's video extensions for Windows' own players and for
   Shear's previews (thumbnails, hover, trim preview and playback). Trimming itself works
   without them; VLC, browsers and Discord play these clips anyway.
