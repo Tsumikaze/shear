@@ -6,6 +6,7 @@
 //! has nothing (loopback is silent when nothing plays). This keeps audio and
 //! video in sync no matter what the devices do.
 use super::buffer::{ClipBuffer, TICKS};
+use super::micproc::MicProc;
 use super::encoder::{AacEncoder, AUDIO_RATE};
 use super::mux::AAC_FRAME;
 use super::StatusSink;
@@ -53,14 +54,24 @@ pub struct MicParams {
     pub device: Option<String>,
     /// Volume in percent, changed live by the recorder on settings reload.
     pub gain: Arc<AtomicU32>,
+    /// Mono and auto level, also changed live.
+    pub mono: Arc<AtomicBool>,
+    pub auto: Arc<AtomicBool>,
 }
 
 struct Source {
     kind: Kind,
     dev: Option<Device>,
-    /// Mic only: the chosen device (None = default) and its live volume.
+    /// Mic: the chosen device (None = default). Loopback: a fixed playback
+    /// device other than the default (None = follow the default).
     wanted: Option<String>,
+    /// A loopback of a non-default playback device ("all outputs").
+    extra: bool,
     gain: Option<Arc<AtomicU32>>,
+    /// Mic only: mono / auto level switches and the processing state.
+    mono: Option<Arc<AtomicBool>>,
+    auto: Option<Arc<AtomicBool>>,
+    proc: MicProc,
     /// Why the device isn't working, or a note (e.g. fell back to default).
     problem: Option<String>,
     /// Using the default mic because the chosen one isn't available.
@@ -84,7 +95,11 @@ impl Source {
             kind,
             dev: None,
             wanted: mic.and_then(|m| m.device.clone()),
+            extra: false,
             gain: mic.map(|m| m.gain.clone()),
+            mono: mic.map(|m| m.mono.clone()),
+            auto: mic.map(|m| m.auto.clone()),
+            proc: MicProc::default(),
             problem: None,
             fell_back: false,
             heard: false,
@@ -95,6 +110,15 @@ impl Source {
             frac: 0.0,
             last_check: Instant::now(),
         };
+        s.reopen();
+        s
+    }
+
+    /// Loopback of one specific (non-default) playback device.
+    fn extra_output(id: String) -> Self {
+        let mut s = Self::new(Kind::Loopback, None);
+        s.wanted = Some(id);
+        s.extra = true;
         s.reopen();
         s
     }
@@ -123,7 +147,7 @@ impl Source {
         self.fell_back = false;
         let label = if self.kind == Kind::Loopback { "system" } else { "mic" };
         let mut result = unsafe { open_device(self.kind, self.wanted.as_deref()) };
-        if let (Err(e), Some(id)) = (&result, &self.wanted) {
+        if let (Err(e), Some(id), Kind::Mic) = (&result, &self.wanted, self.kind) {
             // The chosen mic is unplugged or gone: use the default until it's back.
             crate::log::write(&format!("audio mic '{id}' unavailable ({e}); using the default mic"));
             result = unsafe { open_device(self.kind, None) };
@@ -207,6 +231,14 @@ impl Source {
             self.dev = None;
             self.last_check = Instant::now() - Duration::from_secs(2);
         }
+        if self.kind == Kind::Mic {
+            let volume = self.gain.as_ref().map(|g| g.load(Ordering::Relaxed) as f32 / 100.0).unwrap_or(1.0);
+            let mono = self.mono.as_ref().is_some_and(|m| m.load(Ordering::Relaxed));
+            let auto = self.auto.as_ref().is_some_and(|a| a.load(Ordering::Relaxed));
+            for (_, frames) in packets.iter_mut() {
+                self.proc.process(frames, mono, auto, volume);
+            }
+        }
         for (pos, frames) in packets {
             let expected = self.fifo_pos.map(|p| p + self.fifo.len() as u64);
             let at = pos.or(expected).unwrap_or_else(|| clock.now_sample().saturating_sub(frames.len() as u64 * AUDIO_RATE as u64 / rate as u64));
@@ -251,12 +283,12 @@ impl Source {
             }
         }
         let offset = (pos - from) as usize;
-        let gain = self.gain.as_ref().map(|g| g.load(Ordering::Relaxed) as f32 / 100.0).unwrap_or(1.0);
+        // (The mic's volume is applied in `MicProc`, before its limiter.)
         if offset < out.len() {
             let n = (out.len() - offset).min(self.fifo.len());
             for (m, v) in out[offset..offset + n].iter_mut().zip(self.fifo.drain(..n)) {
-                m[0] += v[0] * gain;
-                m[1] += v[1] * gain;
+                m[0] += v[0];
+                m[1] += v[1];
             }
             pos += n as u64;
         }
@@ -347,13 +379,8 @@ unsafe fn default_device_id(kind: Kind) -> Result<String> {
     Ok(s)
 }
 
-unsafe fn open_device(kind: Kind, mic_id: Option<&str>) -> Result<Device> {
-    let dev = if kind == Kind::Mic {
-        crate::audiodev::open_capture(mic_id)?
-    } else {
-        let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        enumr.GetDefaultAudioEndpoint(eRender, eConsole)?
-    };
+unsafe fn open_device(kind: Kind, id: Option<&str>) -> Result<Device> {
+    let dev = if kind == Kind::Mic { crate::audiodev::open_capture(id)? } else { crate::audiodev::open_render(id)? };
     let idp: PWSTR = dev.GetId()?;
     let id = idp.to_string().unwrap_or_default();
     CoTaskMemFree(Some(idp.0 as _));
@@ -426,7 +453,22 @@ impl Lane {
     }
 }
 
-pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: Arc<AtomicBool>, buf: Arc<ClipBuffer>, status: StatusSink) {
+/// Keep one loopback per non-default playback device (devices come and go,
+/// and the default can change).
+unsafe fn sync_extra_outputs(sources: &mut Vec<Source>) {
+    let default = default_device_id(Kind::Loopback).ok();
+    let want: Vec<String> = crate::audiodev::speaker_ids().into_iter().filter(|id| Some(id) != default.as_ref()).collect();
+    sources.retain(|s| !s.extra || s.wanted.as_ref().is_some_and(|id| want.contains(id)));
+    for id in want {
+        if !sources.iter().any(|s| s.extra && s.wanted.as_ref() == Some(&id)) {
+            crate::log::write(&format!("audio: also recording output {id}"));
+            sources.push(Source::extra_output(id));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn thread_main(system: bool, all_outputs: bool, mic: Option<MicParams>, start: Instant, stop: Arc<AtomicBool>, buf: Arc<ClipBuffer>, status: StatusSink) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -440,7 +482,7 @@ pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: A
     // Track 0 is what you heard. With both sources on, the game audio and the
     // microphone are also kept as tracks of their own (1 and 2), so the editor
     // can show them apart. AAC at this rate is cheap: each track costs ~20 KB/s.
-    let n_lanes = if sources.len() > 1 { 1 + sources.len() } else { 1 };
+    let n_lanes = if system && mic.is_some() { 3 } else { 1 };
     let mut lanes = Vec::new();
     for _ in 0..n_lanes {
         match AacEncoder::create() {
@@ -459,7 +501,15 @@ pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: A
         }
     }
     buf.set_audio_tracks(lanes.len());
-    let describe = |sources: &Vec<Source>| sources.iter().map(|s| s.describe()).collect::<Vec<_>>().join(" + ");
+    let describe = |sources: &Vec<Source>| {
+        let mut d = sources.iter().filter(|s| !s.extra).map(|s| s.describe()).collect::<Vec<_>>().join(" + ");
+        let extra = sources.iter().filter(|s| s.extra && s.dev.is_some()).count();
+        if extra > 0 {
+            d = d.replacen("System audio", &format!("System audio (all {} outputs)", extra + 1), 1);
+        }
+        d
+    };
+    let mut last_sync = Instant::now() - Duration::from_secs(10);
     let mut described = describe(&sources);
     status.audio(&described);
 
@@ -471,9 +521,15 @@ pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: A
     let mut pending_len = 0usize;
     let mut mix: Vec<[f32; 2]> = Vec::new();
     let mut each: Vec<[f32; 2]> = Vec::new();
+    let mut game: Vec<[f32; 2]> = Vec::new();
+    let mut voice: Vec<[f32; 2]> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(10));
+        if system && all_outputs && last_sync.elapsed() > Duration::from_secs(3) {
+            last_sync = Instant::now();
+            unsafe { sync_extra_outputs(&mut sources) };
+        }
         for s in sources.iter_mut() {
             s.maintain();
             s.poll(&clock);
@@ -491,19 +547,39 @@ pub fn thread_main(system: bool, mic: Option<MicParams>, start: Instant, stop: A
         let need = (target - produced) as usize;
         mix.clear();
         mix.resize(need, [0.0; 2]);
-        for (i, s) in sources.iter_mut().enumerate() {
-            if lanes.len() > 1 {
+        // Separate tracks: 1 = everything you hear (all playback devices), 2 = mic.
+        let separate = lanes.len() > 1;
+        if separate {
+            game.clear();
+            game.resize(need, [0.0; 2]);
+            voice.clear();
+            voice.resize(need, [0.0; 2]);
+        }
+        for s in sources.iter_mut() {
+            if separate {
                 each.clear();
                 each.resize(need, [0.0; 2]);
                 s.mix_into(produced, &mut each);
-                for (m, e) in mix.iter_mut().zip(&each) {
+                let dst = if s.kind == Kind::Mic { &mut voice } else { &mut game };
+                for ((m, d), e) in mix.iter_mut().zip(dst.iter_mut()).zip(&each) {
                     m[0] += e[0];
                     m[1] += e[1];
+                    d[0] += e[0];
+                    d[1] += e[1];
                 }
-                lanes[1 + i].push(&each);
             } else {
                 s.mix_into(produced, &mut mix);
             }
+        }
+        if sources.len() > 1 {
+            // A boosted mic on top of loud game audio: ease peaks instead of clipping.
+            for m in mix.iter_mut() {
+                *m = [super::micproc::soft_limit(m[0]), super::micproc::soft_limit(m[1])];
+            }
+        }
+        if separate {
+            lanes[1].push(&game);
+            lanes[2].push(&voice);
         }
         lanes[0].push(&mix);
         produced = target;

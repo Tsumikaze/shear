@@ -8,7 +8,8 @@ pub fn normalize(s: &str) -> String {
 
 /// Pick the folder that best matches any of the candidate names (window
 /// title, product name, install folder, exe name...). Exact matches win; then
-/// one name containing the other (at least 4 characters), longest first.
+/// one name containing the other (at least 4 characters) or starting with it
+/// (at least 3, so "osu!" finds "osu!(lazer)"), longest first.
 pub fn best_match(folders: &[String], candidates: &[String]) -> Option<usize> {
     let cands: Vec<String> = candidates.iter().map(|c| normalize(c)).filter(|c| c.len() >= 2).collect();
     let mut best: Option<(usize, (u8, usize))> = None;
@@ -22,7 +23,7 @@ pub fn best_match(folders: &[String], candidates: &[String]) -> Option<usize> {
                 (2, nf.len())
             } else {
                 let (short, long) = if nf.len() <= nc.len() { (&nf, nc) } else { (nc, &nf) };
-                if short.len() >= 4 && long.contains(short.as_str()) {
+                if (short.len() >= 4 && long.contains(short.as_str())) || (short.len() >= 3 && long.starts_with(short.as_str())) {
                     (1, short.len())
                 } else {
                     continue;
@@ -66,6 +67,14 @@ mod tests {
         assert_eq!(m(&["Minecraft 1.21.1 - Singleplayer", "javaw"]), Some("Minecraft"));
         assert_eq!(m(&["RocketLeague"]), Some("Rocket League"));
         assert_eq!(m(&["Google Chrome", "chrome"]), None);
+        // osu!lazer: title and exe are "osu!", installed in %LOCALAPPDATA%\osulazer\current.
+        let osu = f(&["osu!(lazer)", "Valorant"]);
+        assert_eq!(best_match(&osu, &f(&["osu!", "osu!", "current", "osulazer", "Local", "AppData"])), Some(0));
+        assert_eq!(best_match(&osu, &f(&["osu!"])), Some(0));
+        // An exact folder still beats a longer one that merely starts the same.
+        let both = f(&["osu!(lazer)", "osu!"]);
+        assert_eq!(best_match(&both, &f(&["osu!", "osu!"])), Some(1));
+        assert_eq!(best_match(&both, &f(&["osu!", "osulazer"])), Some(0));
         assert_eq!(m(&[]), None);
     }
 

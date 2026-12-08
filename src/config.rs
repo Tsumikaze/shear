@@ -199,11 +199,18 @@ pub struct Config {
     /// Index into the list of desktop monitors (see `display::monitors`).
     pub monitor: u32,
     pub system_audio: bool,
+    /// Record every playback device, not just the default one (a media
+    /// player or game set to other speakers / headphones is heard too).
+    pub all_outputs: bool,
     pub microphone: bool,
     /// Recording device id; None = Windows' default microphone.
     pub mic_device: Option<String>,
     /// Microphone volume in percent (100 = as recorded).
     pub mic_volume: u32,
+    /// The mic in both ears (and the live channel of a one-sided mic).
+    pub mic_mono: bool,
+    /// Raise a quiet voice to a steady level automatically.
+    pub mic_auto_level: bool,
     pub hotkey: Hotkey,
     pub clips_dir: PathBuf,
     /// Save into a subfolder matching the game (e.g. E:\videos\Valorant).
@@ -246,9 +253,12 @@ impl Default for Config {
             blend_fps: 0,
             monitor: 0,
             system_audio: true,
+            all_outputs: true,
             microphone: false,
             mic_device: None,
             mic_volume: 100,
+            mic_mono: true,
+            mic_auto_level: true,
             hotkey: Hotkey::default(),
             clips_dir: crate::win::videos_dir().join("Shear"),
             game_folders: true,
@@ -296,7 +306,7 @@ impl Config {
     /// Settings whose change requires restarting the capture pipeline.
     /// (Mic volume is applied live and isn't part of it.)
     #[allow(clippy::type_complexity)]
-    pub fn capture_key(&self) -> (u32, Resolution, Quality, Codec, (bool, u32), u32, bool, bool, Option<String>) {
+    pub fn capture_key(&self) -> (u32, Resolution, Quality, Codec, (bool, u32), u32, (bool, bool), bool, Option<String>) {
         (
             self.fps,
             self.resolution,
@@ -304,7 +314,7 @@ impl Config {
             self.codec,
             (self.frame_blend, self.blend_fps),
             self.monitor,
-            self.system_audio,
+            (self.system_audio, self.all_outputs),
             self.microphone,
             self.mic_device.clone(),
         )

@@ -915,8 +915,14 @@ impl App {
                 setting_row(ui, "System audio", "Game, music, voice chat — everything you hear", |ui| {
                     changed |= toggle(ui, &mut self.cfg.system_audio).changed();
                 });
+                if self.cfg.system_audio {
+                    divider(ui);
+                    setting_row(ui, "All outputs", "Also records apps playing to other speakers or headphones than the default", |ui| {
+                        changed |= toggle(ui, &mut self.cfg.all_outputs).changed();
+                    });
+                }
                 divider(ui);
-                setting_row(ui, "Microphone", "Mixed in with system audio", |ui| {
+                setting_row(ui, "Microphone", "Mixed in with system audio, and kept as its own track too", |ui| {
                     changed |= toggle(ui, &mut self.cfg.microphone).changed();
                 });
                 if self.cfg.microphone {
@@ -1440,6 +1446,15 @@ impl App {
             if r.drag_stopped() || (r.changed() && !r.dragged()) {
                 *changed = true;
             }
+        });
+        divider(ui);
+        setting_row(ui, "Mono or stereo", "Mono: your voice in both ears, even from a one-sided mic or audio interface", |ui| {
+            let opts = [(false, "Stereo".to_string()), (true, "Mono".to_string())];
+            *changed |= chips(ui, &mut self.cfg.mic_mono, &opts);
+        });
+        divider(ui);
+        setting_row(ui, "Auto level", "Brings a quiet voice up to a steady level; doesn't boost silence", |ui| {
+            *changed |= toggle(ui, &mut self.cfg.mic_auto_level).changed();
         });
         if let Some(e) = error {
             ui.horizontal(|ui| {

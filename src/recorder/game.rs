@@ -179,11 +179,18 @@ fn is_generic_product(s: &str) -> bool {
 pub fn clip_path(cfg: &Config) -> PathBuf {
     let root = cfg.clips_dir.clone();
     let game = current();
+    match &game {
+        Some(g) => crate::log::write(&format!("save: game '{}', known as {:?}", g.display, g.candidates)),
+        None => crate::log::write("save: no game in front (desktop)"),
+    }
     let (dir, label) = match game {
         Some(g) if cfg.game_folders => {
             let folders = subfolders(&root);
             match best_match(&folders, &g.candidates) {
-                Some(i) => (root.join(&folders[i]), folders[i].clone()),
+                Some(i) => {
+                    crate::log::write(&format!("save: matched folder '{}'", folders[i]));
+                    (root.join(&folders[i]), folders[i].clone())
+                }
                 None if cfg.new_game_folders => (root.join(&g.display), g.display),
                 None => (root.clone(), g.display),
             }

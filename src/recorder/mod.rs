@@ -5,6 +5,7 @@ mod blend;
 mod buffer;
 mod encoder;
 mod game;
+mod micproc;
 mod mux;
 mod video;
 
@@ -113,6 +114,9 @@ struct Pipeline {
     threads: Vec<JoinHandle<()>>,
     /// Mic volume in percent, applied live by the audio thread.
     mic_gain: Arc<std::sync::atomic::AtomicU32>,
+    /// Mono / auto level, also applied live.
+    mic_mono: Arc<AtomicBool>,
+    mic_auto: Arc<AtomicBool>,
 }
 
 impl Pipeline {
@@ -133,20 +137,23 @@ impl Pipeline {
             );
         }
         let mic_gain = Arc::new(std::sync::atomic::AtomicU32::new(cfg.mic_volume));
+        let mic_mono = Arc::new(AtomicBool::new(cfg.mic_mono));
+        let mic_auto = Arc::new(AtomicBool::new(cfg.mic_auto_level));
         if cfg.system_audio || cfg.microphone {
             let (stop, buf, status) = (stop.clone(), buf.clone(), status.clone());
             let sys = cfg.system_audio;
-            let mic = cfg.microphone.then(|| audio::MicParams { device: cfg.mic_device.clone(), gain: mic_gain.clone() });
+            let all = cfg.all_outputs;
+            let mic = cfg.microphone.then(|| audio::MicParams { device: cfg.mic_device.clone(), gain: mic_gain.clone(), mono: mic_mono.clone(), auto: mic_auto.clone() });
             threads.push(
                 std::thread::Builder::new()
                     .name("audio".into())
-                    .spawn(move || audio::thread_main(sys, mic, start, stop, buf, status))
+                    .spawn(move || audio::thread_main(sys, all, mic, start, stop, buf, status))
                     .unwrap(),
             );
         } else {
             status.audio("Off");
         }
-        Self { stop, threads, mic_gain }
+        Self { stop, threads, mic_gain, mic_mono, mic_auto }
     }
 
     fn stop(self) {
@@ -567,6 +574,8 @@ fn reload(s: &mut State) {
     s.buf.set_keep_seconds(new.clip_seconds);
     if let Some(p) = &s.pipeline {
         p.mic_gain.store(new.mic_volume, Ordering::Relaxed);
+        p.mic_mono.store(new.mic_mono, Ordering::Relaxed);
+        p.mic_auto.store(new.mic_auto_level, Ordering::Relaxed);
     }
     s.cfg = new;
     if restart {
