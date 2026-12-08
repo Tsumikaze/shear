@@ -206,7 +206,14 @@ pub fn hevc_to_av1(src: &Path, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> R
     })?;
     let favorite = crate::clipmeta::is_favorite(src);
     let shear = crate::clipmeta::is_shear(src);
-    if !crate::win::recycle(src) {
+    // The editor's players may still be letting go of the file: retry briefly.
+    let recycled = (0..15).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        crate::win::recycle(src)
+    });
+    if !recycled {
         let _ = std::fs::remove_file(&part);
         return Err("couldn't move the original to the Recycle Bin (is it open somewhere?)".into());
     }
