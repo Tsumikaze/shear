@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "shear"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
  "cc",
  "chrono",

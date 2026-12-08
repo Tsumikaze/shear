@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.0
+
+- **Convert old HEVC clips to AV1.** AV1 plays smoothly on your GPU everywhere in
+  Windows with Microsoft's free AV1 extension, and the files are smaller.
+  - One clip: its **···** menu → *Convert to AV1*, or the button under the picture in
+    the editor.
+  - All of them: Settings → Video → *Convert old HEVC clips* → **Convert all to AV1**.
+  - The video is re-encoded on your graphics card by the same AV1 encoder Shear
+    records with, at about the same quality. The sound tracks (mix, game, mic) are
+    copied unchanged.
+  - The converted clip keeps the original's name, favourite star and game folder. The
+    HEVC original goes to the Recycle Bin, so nothing is lost if you change your mind.
+  - Clips convert one at a time in the background, with progress and a Cancel button.
+
 ## 0.9.4
 
 - **Lighter built-in HEVC decoding**, so the window stops freezing on HEVC clips:
