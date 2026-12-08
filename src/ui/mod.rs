@@ -882,7 +882,7 @@ impl App {
                     });
                 }
                 divider(ui);
-                setting_row(ui, "Codec", "AV1: ~40% smaller files, plays smoothly (free Windows AV1 extension)", |ui| {
+                setting_row_info(ui, "Codec", Some("No HEVC because HEVC SUCKS!!!!"), "AV1: ~40% smaller files, plays smoothly (free Windows AV1 extension)", |ui| {
                     let opts: Vec<(Codec, String)> = Codec::ALL.iter().rev().map(|c| (*c, c.label().to_string())).collect();
                     changed |= chips(ui, &mut self.cfg.codec, &opts);
                 });
