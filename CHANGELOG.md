@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.1
+
+- **HEVC clips play in the editor again with the built-in decoder.** When decoding was
+  slower than real time, every picture was skipped, so you saw no video and the
+  playhead stayed at 0:00. Now several one-second chunks of the clip are decoded at
+  once on separate CPU cores, and if decoding still falls behind, a picture is shown
+  at least 10 times a second.
+- **The editor plays the clip's main sound track** (game + microphone), chosen
+  explicitly. Before, it played whichever audio track Windows listed first.
+- `ui.log` now notes which decoder and audio track the editor uses, and why a clip
+  can't be decoded.
+
 ## 0.9.0
 
 - **Louder, clearer mic** (Settings → Audio):
