@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0
+
+- **HEVC is gone.** Shear records in **H.264** or **AV1** only. If your settings were
+  on HEVC, they switch to AV1 by themselves. AV1 makes smaller files, and Windows plays
+  it with Microsoft's free AV1 extension (HEVC needs a paid one).
+- Removed Shear's built-in HEVC decoder. `shear.exe` is noticeably smaller.
+  Old HEVC clips still open in the editor if Windows can decode HEVC.
+- Removed **Convert to AV1**.
+- The Codec setting has an info button explaining why there's no HEVC.
+
 ## 0.10.0
 
 - **Convert old HEVC clips to AV1.** AV1 plays smoothly on your GPU everywhere in

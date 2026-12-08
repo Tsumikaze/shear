@@ -8,7 +8,7 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 
 | | |
 | --- | --- |
-| Latest release | **v0.10.0** (2026-12-08) |
+| Latest release | **v0.11.0** (2026-12-08) |
 | Builds | Every push is built and tested on Windows by GitHub Actions ([build](https://github.com/Tsumikaze/shear/actions/workflows/build.yml)); a new version number publishes a release automatically |
 | Tested on real Windows | **In review.** The main features are confirmed working with v0.3.2 on the developer's PC (i7-12700K, RX 9070 XT, Windows 10); the less critical checks are still open in [#1](https://github.com/Tsumikaze/shear/issues/1) |
 
@@ -16,13 +16,6 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 Development happens in a Linux cloud environment, cross-compiling for Windows:
 - **Compiles** for Windows (MinGW locally, MSVC in CI) with no warnings.
 - **Unit tests:** replay buffer trimming/extension (including extending past the buffer length), game-folder matching, clip-name recognition.
-- **Convert to AV1:** the remuxer was checked with real AV1 video and Shear's three
-  audio tracks (names, default track, decode with ffmpeg). The decoder's full-size NV12
-  output is byte-identical to ffmpeg's. The GPU AV1 encode step needs real hardware.
-- **Built-in HEVC decoder:** decoded x265 clips and HEVC clips written by Shear's own
-  muxer, compared with ffmpeg (luma/colour within 3/255 using the same chroma filter),
-  checked exact-frame seeking and forward scrubbing, and measured speed (1440p without
-  WPP: ~22 fps on 4 cloud cores).
 - **Mic processing:** unit tests for mono (one-sided mic), auto level (quiet voice up,
   silence not boosted) and the limiter.
 - **MP4 output and trimming:** real H.264, HEVC and AV1 streams (+ AAC) generated with
@@ -44,6 +37,9 @@ tracked in [#1](https://github.com/Tsumikaze/shear/issues/1), which stays open u
 the owner has gone through them.
 
 ## Done
+
+### v0.11.0
+- [x] Removed HEVC (recording, built-in decoder, libde265) and Convert to AV1; Codec row info button
 
 ### v0.10.0
 - [x] Convert HEVC clips to AV1 (GPU encode, audio tracks copied unchanged; one, or all from Settings)
@@ -136,9 +132,8 @@ Nothing scheduled. Pick from the ideas below, or open an issue.
 - Frame blending is new and not yet checked on real hardware. If its shaders can't be
   compiled on a PC, Shear logs it and records without blending.
 - HDR desktops may look washed out.
-- Smooth HEVC playback needs Microsoft's paid HEVC extension; without it, Shear decodes
-  HEVC on the CPU, which can stutter at 1440p. AV1 (free extension) is the better choice.
-- AV1/HEVC clips need Microsoft's video extensions for Windows' own players and for
+- No HEVC (by choice, since 0.11.0): Windows only plays it with a paid extension.
+- AV1 clips need Microsoft's free AV1 extension for Windows' own players and for
   Shear's previews (thumbnails, hover, trim preview and playback). Trimming itself works
   without them; VLC, browsers and Discord play these clips anyway.
 - Windows only (by design).
