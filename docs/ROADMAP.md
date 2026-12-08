@@ -8,7 +8,7 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 
 | | |
 | --- | --- |
-| Latest release | **v0.9.1** (2026-12-08) |
+| Latest release | **v0.9.2** (2026-12-08) |
 | Builds | Every push is built and tested on Windows by GitHub Actions ([build](https://github.com/Tsumikaze/shear/actions/workflows/build.yml)); a new version number publishes a release automatically |
 | Tested on real Windows | **In review.** The main features are confirmed working with v0.3.2 on the developer's PC (i7-12700K, RX 9070 XT, Windows 10); the less critical checks are still open in [#1](https://github.com/Tsumikaze/shear/issues/1) |
 
@@ -41,6 +41,11 @@ tracked in [#1](https://github.com/Tsumikaze/shear/issues/1), which stays open u
 the owner has gone through them.
 
 ## Done
+
+### v0.9.2
+- [x] Editor decodes audio tracks itself (correct playback track and waveforms)
+- [x] Smoother built-in HEVC playback (streamed GOPs, more decoders, head start)
+- [x] Per-track audio levels in the recorder log
 
 ### v0.9.1
 - [x] Built-in HEVC playback: GOP-parallel decoding, never stuck at 0:00

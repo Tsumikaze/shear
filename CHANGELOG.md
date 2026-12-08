@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.2
+
+- **The editor plays the right sound and draws the right waveforms.** On clips with
+  separate tracks, Windows' MP4 reader sometimes handed Shear the wrong track: the
+  editor played silence or only the mic, and the Game and Microphone lines looked
+  identical. Shear now reads each audio track straight from the clip and decodes it
+  itself, so playback uses the real mix and every line shows its own track. Clips
+  saved by earlier versions are fine; the sound was always in them.
+- **Smoother HEVC playback with the built-in decoder:**
+  - Pictures appear right away instead of after a full second.
+  - Up to half your CPU's threads decode in parallel.
+  - Playback gets a short head start.
+  - For perfectly smooth playback, the editor links Microsoft's free HEVC support,
+    which decodes on your GPU.
+- `recorder.log` notes each audio track's level once a minute.
+
 ## 0.9.1
 
 - **HEVC clips play in the editor again with the built-in decoder.** When decoding was
