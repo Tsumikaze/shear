@@ -64,7 +64,7 @@ pub struct Snapshot {
 pub struct ClipBuffer(Mutex<Inner>);
 
 /// Inspect one encoded frame: is it a keyframe, and which parameter sets does it carry?
-pub(crate) fn inspect(codec: VideoCodec, data: &[u8], clean_point: bool) -> (bool, Vec<(u8, Vec<u8>)>) {
+fn inspect(codec: VideoCodec, data: &[u8], clean_point: bool) -> (bool, Vec<(u8, Vec<u8>)>) {
     let mut params = Vec::new();
     let mut key = false;
     match codec {

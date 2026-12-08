@@ -13,7 +13,6 @@ mod cleanup;
 mod clipfile;
 mod clipmeta;
 mod config;
-mod convert;
 mod display;
 mod game_match;
 mod hevc;

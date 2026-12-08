@@ -402,8 +402,6 @@ pub struct AudioSample {
     pub time: f64,
     pub offset: u64,
     pub size: u32,
-    /// Duration in the track's timescale.
-    pub dur: u32,
 }
 
 /// An AAC audio track, read straight from the MP4 (so the editor plays and
@@ -414,11 +412,6 @@ pub struct AudioTrackData {
     pub name: String,
     /// Players use it by default (Shear's mix).
     pub enabled: bool,
-    pub group: u16,
-    pub language: u16,
-    pub timescale: u32,
-    /// The whole `stsd` box (copied unchanged when remuxing).
-    pub stsd: Vec<u8>,
     pub sample_rate: u32,
     pub channels: u32,
     /// AudioSpecificConfig from `esds`.
@@ -484,7 +477,7 @@ pub fn audio_track_data(path: &Path) -> Result<Vec<AudioTrackData>> {
     let tracks = read_tracks(&mut f)?;
     let mut out = Vec::new();
     for t in &tracks {
-        let Kind::Audio { enabled, name, group } = &t.kind else { continue };
+        let Kind::Audio { enabled, name, .. } = &t.kind else { continue };
         let stsd = child(&t.stsd, b"stsd").unwrap_or(&t.stsd[8..]);
         let Some(entry) = stsd.get(8..) else { continue };
         if entry.get(4..8) != Some(&b"mp4a"[..]) {
@@ -497,15 +490,11 @@ pub fn audio_track_data(path: &Path) -> Result<Vec<AudioTrackData>> {
         let rate = body.get(24..26).map(|b| u16::from_be_bytes([b[0], b[1]]) as u32).unwrap_or(48_000);
         let Some(asc) = body.get(28..).and_then(|b| child(b, b"esds")).and_then(esds_asc) else { continue };
         let samples = (0..t.dts.len())
-            .map(|i| AudioSample { time: t.dts[i] as f64 / t.timescale.max(1) as f64, offset: t.offsets[i], size: t.sizes[i], dur: t.durs[i] })
+            .map(|i| AudioSample { time: t.dts[i] as f64 / t.timescale.max(1) as f64, offset: t.offsets[i], size: t.sizes[i] })
             .collect();
         out.push(AudioTrackData {
             name: name.clone(),
             enabled: *enabled,
-            group: *group,
-            language: t.language,
-            timescale: t.timescale,
-            stsd: t.stsd.clone(),
             sample_rate: if rate == 0 { t.timescale } else { rate },
             channels: channels.max(1),
             asc,

@@ -123,8 +123,6 @@ pub struct VideoEncoder {
 pub enum EncoderEvent {
     NeedInput,
     HaveOutput,
-    /// All input given before `drain()` has come out.
-    DrainComplete,
     Other,
 }
 
@@ -299,16 +297,9 @@ impl VideoEncoder {
             EncoderEvent::NeedInput
         } else if t == METransformHaveOutput.0 as u32 {
             EncoderEvent::HaveOutput
-        } else if t == METransformDrainComplete.0 as u32 {
-            EncoderEvent::DrainComplete
         } else {
             EncoderEvent::Other
         })
-    }
-
-    /// No more input: the encoder will output what it still holds.
-    pub fn drain(&self) -> Result<()> {
-        unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
     }
 
     pub fn input(&self, sample: &IMFSample) -> Result<()> {
