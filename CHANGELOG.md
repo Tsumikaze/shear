@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.3
+
+- **No more freezing when opening HEVC clips.** The built-in HEVC decoder started too
+  many threads at once and starved the window. It now uses at most a quarter of your
+  CPU, with fewer helper threads. Playback, hover previews and thumbnails decode at
+  lower priority, so the window and your game always come first, and playback
+  stutters less.
+
 ## 0.9.2
 
 - **The editor plays the right sound and draws the right waveforms.** On clips with
