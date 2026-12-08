@@ -11,9 +11,7 @@ use windows::Win32::System::Com::*;
 
 const MF_VERSION: u32 = 0x0002_0070;
 pub(super) const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-pub(super) const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 pub(super) const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
-const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 const MEDIASOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
 
 pub(super) fn mf_thread_init() {
@@ -577,6 +575,19 @@ fn plan(w: u32, h: u32, fps: u32, video_bps: u32, audio_bytes_per_sec: u32) -> P
     Plan { width: out_w, height: out_h, fps: (fps / step).max(1), step, video_bps, audio_bytes_per_sec }
 }
 
+/// 16-bit PCM bytes as a Media Foundation sample.
+unsafe fn pcm_sample(bytes: &[u8]) -> Result<IMFSample> {
+    let buf = MFCreateMemoryBuffer(bytes.len() as u32)?;
+    let mut p = std::ptr::null_mut();
+    buf.Lock(&mut p, None, None)?;
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    buf.Unlock()?;
+    buf.SetCurrentLength(bytes.len() as u32)?;
+    let s = MFCreateSample()?;
+    s.AddBuffer(&buf)?;
+    Ok(s)
+}
+
 unsafe fn probe(src: &Path) -> Result<(u32, u32, u32, u64)> {
     let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), None)?;
     let t = reader.GetNativeMediaType(FIRST_VIDEO, 0)?;
@@ -593,7 +604,9 @@ unsafe fn encode(src: &Path, dst: &Path, p: &Plan, dur: u64, progress: &dyn Fn(f
     let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), &ra)?;
     reader.SetStreamSelection(ALL_STREAMS, false)?;
     reader.SetStreamSelection(FIRST_VIDEO, true)?;
-    let has_audio = reader.SetStreamSelection(FIRST_AUDIO, true).is_ok();
+    // Sound: the clip's main track (Shear's mix), decoded by us. Windows' MP4
+    // reader can hand out the wrong one of several audio tracks.
+    let mut audio = TrackAudio::main(src).ok().filter(|a| a.rate == 48_000 || a.rate == 44_100);
 
     let vin = MFCreateMediaType()?;
     vin.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -609,22 +622,20 @@ unsafe fn encode(src: &Path, dst: &Path, p: &Plan, dur: u64, progress: &dyn Fn(f
     vin.CopyAllItems(&venc_in)?;
     venc_in.SetUINT64(&MF_MT_FRAME_RATE, pack(p.fps, 1))?;
 
+    let rate = audio.as_ref().map(|a| a.rate).unwrap_or(48_000);
     let ain = MFCreateMediaType()?;
     ain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     ain.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
     ain.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-    ain.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+    ain.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
     ain.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
     ain.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-    ain.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192_000)?;
-    let has_audio = has_audio && reader.SetCurrentMediaType(FIRST_AUDIO, None, &ain).is_ok();
-    if !has_audio {
-        let _ = reader.SetStreamSelection(FIRST_AUDIO, false);
-    }
+    ain.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4)?;
 
     // Encoder side: hardware H.264 + AAC into MP4.
     let wa = attrs(
-        &[(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1), (MF_SINK_WRITER_DISABLE_THROTTLING, 1)],
+        // moov first ("fast start"): what upload sites expect.
+        &[(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1), (MF_SINK_WRITER_DISABLE_THROTTLING, 1), (MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1)],
         &[(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4)],
     )?;
     let writer = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &wa)?;
@@ -642,12 +653,12 @@ unsafe fn encode(src: &Path, dst: &Path, p: &Plan, dur: u64, progress: &dyn Fn(f
     writer.SetInputMediaType(vs, &venc_in, None)?;
 
     let mut astream = None;
-    if has_audio {
+    if audio.is_some() {
         let aout = MFCreateMediaType()?;
         aout.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
         aout.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
         aout.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        aout.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+        aout.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
         aout.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
         aout.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, p.audio_bytes_per_sec)?;
         let a = writer.AddStream(&aout)?;
@@ -656,9 +667,34 @@ unsafe fn encode(src: &Path, dst: &Path, p: &Plan, dur: u64, progress: &dyn Fn(f
     }
     writer.BeginWriting()?;
 
+    // Write the sound up to `until` (100 ns), interleaved with the pictures.
+    let mut pcm: Vec<f32> = Vec::new();
+    let mut audio_done = audio.is_none();
+    let mut write_audio = |until: i64| -> Result<()> {
+        let (Some(a), Some(stream)) = (audio.as_mut(), astream) else { return Ok(()) };
+        while !audio_done {
+            pcm.clear();
+            let Some(t) = a.decode_next(&mut pcm) else {
+                audio_done = true;
+                break;
+            };
+            if !pcm.is_empty() {
+                let bytes: Vec<u8> = pcm.iter().flat_map(|v| ((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+                let s = pcm_sample(&bytes)?;
+                s.SetSampleTime((t * 1e7) as i64)?;
+                s.SetSampleDuration((pcm.len() as i64 / 2) * 10_000_000 / rate as i64)?;
+                writer.WriteSample(stream, &s)?;
+            }
+            if (t * 1e7) as i64 > until {
+                break;
+            }
+        }
+        Ok(())
+    };
+
     let mut kinds: HashMap<u32, bool> = HashMap::new(); // stream -> is_video
     let mut ended = 0;
-    let wanted = 1 + astream.is_some() as usize;
+    let wanted = 1;
     let mut frame_no: u64 = 0;
     let frame_dur = 10_000_000i64 / p.fps.max(1) as i64;
     let mut last_report = 0.0f32;
@@ -667,7 +703,7 @@ unsafe fn encode(src: &Path, dst: &Path, p: &Plan, dur: u64, progress: &dyn Fn(f
         let mut flags = 0u32;
         let mut ts = 0i64;
         let mut sample = None;
-        reader.ReadSample(ANY_STREAM, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+        reader.ReadSample(FIRST_VIDEO, 0, Some(&mut idx), Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
         let is_video = *kinds.entry(idx).or_insert_with(|| {
             reader
                 .GetCurrentMediaType(idx)
@@ -680,6 +716,7 @@ unsafe fn encode(src: &Path, dst: &Path, p: &Plan, dur: u64, progress: &dyn Fn(f
                 if frame_no % p.step as u64 == 0 {
                     s.SetSampleDuration(frame_dur)?;
                     writer.WriteSample(vs, &s)?;
+                    write_audio(ts + 5_000_000)?;
                 }
                 frame_no += 1;
                 if dur > 0 {
@@ -689,14 +726,13 @@ unsafe fn encode(src: &Path, dst: &Path, p: &Plan, dur: u64, progress: &dyn Fn(f
                         progress(f);
                     }
                 }
-            } else if let Some(a) = astream {
-                writer.WriteSample(a, &s)?;
             }
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             ended += 1;
         }
     }
+    write_audio(i64::MAX)?;
     writer.Finalize()?;
     progress(1.0);
     Ok(())
