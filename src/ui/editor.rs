@@ -347,14 +347,17 @@ impl Editor {
             });
         });
         if self.own_hevc {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("HEVC is played by Shear's own decoder on the CPU. For perfectly smooth playback, add Microsoft's free HEVC support (uses your GPU):")
-                        .size(12.0)
-                        .color(TEXT_FAINT),
+                    RichText::new(
+                        "HEVC is decoded by Shear on the CPU, so playback can stutter. Windows decodes HEVC on the GPU only with Microsoft's paid HEVC extension. \
+                         Tip: record in AV1 instead (Settings > Video > Codec): smaller files, and it plays smoothly with Microsoft's free AV1 extension.",
+                    )
+                    .size(12.0)
+                    .color(TEXT_FAINT),
                 );
-                if ui.link(RichText::new("Get it from the Microsoft Store").size(12.0)).clicked() {
-                    crate::win::open_url("ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ");
+                if ui.link(RichText::new("Get the free AV1 extension").size(12.0)).clicked() {
+                    crate::win::open_url("ms-windows-store://pdp/?ProductId=9MVZQVXJBQ9V");
                 }
             });
         }
