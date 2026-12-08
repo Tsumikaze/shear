@@ -40,6 +40,7 @@ in **Settings → General**. If you move the exe later, toggle it off and on aga
 | Send to Discord | **Copy**, then Ctrl+V. If it's too big: **···** → *Shrink for Discord*. The small copy is made and copied for you |
 | Keep a clip forever | Click its ☆. Favourites are never auto-deleted |
 | Find a clip | Search box, game filter, sort menu and *Favourites* filter above the list |
+| Post on X / Twitter | **···** → *Export for X / Twitter*: an H.264 copy X accepts (X doesn't take AV1), copied for pasting |
 | Peek into a clip | Move the mouse across its thumbnail to scrub through it |
 | Change hotkey / length / quality | **Settings**. Changes apply instantly |
 | Quit | Right-click the tray icon → *Quit* |

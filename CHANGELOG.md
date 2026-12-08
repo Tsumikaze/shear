@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.1
+
+- **Export for X / Twitter** (clip menu **···**): X doesn't accept AV1, only H.264.
+  This saves an H.264 copy next to the clip, named "<name> (X).mp4", that meets X's
+  limits: up to 1920×1200, 60 fps and 512 MB, with the main sound track. It's copied
+  to the clipboard, ready to paste into a post.
+- **Shrink for Discord now always keeps the right sound.** On clips with separate
+  tracks it could take the wrong one, such as just the microphone. Shrunk and exported
+  files also put their index at the start, as upload sites prefer.
+
 ## 0.11.0
 
 - **HEVC is gone.** Shear records in **H.264** or **AV1** only. If your settings were
