@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.2
+
+- "Export for X / Twitter" is now called **Export for Twitter**, and the file it saves
+  is "<name> (Twitter).mp4".
+- Old HEVC clips without a thumbnail now show **"HEVC · no preview"** instead of an
+  empty tile. Shear doesn't decode HEVC any more, and Windows only does with Microsoft's
+  paid extension.
+
 ## 0.11.1
 
 - **Export for X / Twitter** (clip menu **···**): X doesn't accept AV1, only H.264.
