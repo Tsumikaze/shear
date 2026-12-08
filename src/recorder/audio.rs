@@ -523,6 +523,11 @@ pub fn thread_main(system: bool, all_outputs: bool, mic: Option<MicParams>, star
     let mut each: Vec<[f32; 2]> = Vec::new();
     let mut game: Vec<[f32; 2]> = Vec::new();
     let mut voice: Vec<[f32; 2]> = Vec::new();
+    // Loudest sample per track since the last log line (diagnostics).
+    let mut peaks = [0f32; 3];
+    let mut last_level_log = Instant::now();
+    let peak = |b: &[[f32; 2]]| b.iter().map(|f| f[0].abs().max(f[1].abs())).fold(0.0f32, f32::max);
+    let db = |p: f32| if p <= 1e-6 { "silent".to_string() } else { format!("{:.0} dB", 20.0 * p.log10()) };
 
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(10));
@@ -580,8 +585,21 @@ pub fn thread_main(system: bool, all_outputs: bool, mic: Option<MicParams>, star
         if separate {
             lanes[1].push(&game);
             lanes[2].push(&voice);
+            peaks[1] = peaks[1].max(peak(&game));
+            peaks[2] = peaks[2].max(peak(&voice));
         }
         lanes[0].push(&mix);
+        peaks[0] = peaks[0].max(peak(&mix));
+        if last_level_log.elapsed() > Duration::from_secs(60) {
+            last_level_log = Instant::now();
+            let line = if separate {
+                format!("audio levels (last minute): mix {}, game {}, mic {}", db(peaks[0]), db(peaks[1]), db(peaks[2]))
+            } else {
+                format!("audio levels (last minute): {}", db(peaks[0]))
+            };
+            crate::log::write(&line);
+            peaks = [0.0; 3];
+        }
         produced = target;
         pending_len += need;
 
