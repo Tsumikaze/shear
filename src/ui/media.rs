@@ -86,6 +86,16 @@ enum AnyReader {
 
 impl AnyReader {
     fn open(path: &Path) -> std::result::Result<Self, String> {
+        let r = Self::open_inner(path);
+        match &r {
+            Ok(Self::Hevc(_)) => crate::log::write(&format!("preview {}: built-in HEVC decoder", path.display())),
+            Err(e) => crate::log::write(&format!("preview {}: can't decode ({e})", path.display())),
+            _ => {}
+        }
+        r
+    }
+
+    fn open_inner(path: &Path) -> std::result::Result<Self, String> {
         if use_own_hevc(path) {
             return crate::hevc::HevcReader::open(path).map(Self::Hevc);
         }

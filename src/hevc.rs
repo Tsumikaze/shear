@@ -48,8 +48,9 @@ pub struct HevcReader {
     len_size: usize,
     params: Vec<Vec<u8>>,
     ctx: *mut c_void,
-    /// Next sample (decode order) to feed.
+    /// Next sample (decode order) to feed, and where to stop feeding.
     next: usize,
+    limit: usize,
     flushed: bool,
     buf: Vec<u8>,
     /// Time of the last picture handed out (None after a seek).
@@ -89,7 +90,7 @@ impl HevcReader {
         }
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) as i32;
         unsafe { de265_start_worker_threads(ctx, threads) };
-        let mut r = Self { file, track, len_size, params, ctx, next: 0, flushed: false, buf: Vec::new(), last: None };
+        let mut r = Self { file, track, len_size, params, ctx, next: 0, limit: usize::MAX, flushed: false, buf: Vec::new(), last: None };
         r.push_params();
         Ok(r)
     }
@@ -112,12 +113,41 @@ impl HevcReader {
         unsafe { de265_reset(self.ctx) };
         self.push_params();
         self.next = self.track.keyframe_before(t);
+        self.limit = usize::MAX;
         self.flushed = false;
         self.last = None;
     }
 
+    /// Decode only samples `start..end` (decode order) from here on:
+    /// one independent group of pictures.
+    fn seek_range(&mut self, start: usize, end: usize) {
+        unsafe { de265_reset(self.ctx) };
+        self.push_params();
+        self.next = start;
+        self.limit = end;
+        self.flushed = false;
+        self.last = None;
+    }
+
+    /// Sample index ranges of the clip's GOPs (keyframe to next keyframe).
+    pub fn gops(&self) -> Vec<(usize, usize)> {
+        let keys: Vec<usize> = self.track.samples.iter().enumerate().filter(|(_, s)| s.key).map(|(i, _)| i).collect();
+        let n = self.track.samples.len();
+        let mut out: Vec<(usize, usize)> = keys.windows(2).map(|w| (w[0], w[1])).collect();
+        if let Some(&last) = keys.last() {
+            out.push((last, n));
+        }
+        if out.is_empty() && n > 0 {
+            out.push((0, n));
+        }
+        out
+    }
+
     /// Feed the next frame's NAL units. False at the end of the clip.
     fn feed(&mut self) -> bool {
+        if self.next >= self.limit {
+            return false;
+        }
         let Some(s) = self.track.samples.get(self.next).copied() else { return false };
         let idx = self.next as i64;
         self.next += 1;
@@ -141,7 +171,12 @@ impl HevcReader {
 
     /// The next picture in display order, scaled to at most `max_w` wide.
     pub fn next_picture(&mut self, max_w: usize) -> Option<Picture> {
-        // Keep a few frames queued so worker threads have work.
+        let (img, time) = self.next_image()?;
+        Some(unsafe { convert(&Yuv::of(img), time, max_w) })
+    }
+
+    /// The next decoded image (valid until the next decoder call) and its time.
+    fn next_image(&mut self) -> Option<(*const c_void, f64)> {
         let mut spins = 0;
         loop {
             let img = unsafe { de265_get_next_picture(self.ctx) };
@@ -149,7 +184,7 @@ impl HevcReader {
                 let pts = unsafe { de265_get_image_PTS(img) };
                 let time = self.track.samples.get(pts.max(0) as usize).map(|s| s.time).unwrap_or(0.0);
                 self.last = Some(time);
-                return Some(unsafe { to_rgba(img, time, max_w) });
+                return Some((img, time));
             }
             let mut more = 0;
             let err = unsafe { de265_decode(self.ctx, &mut more) };
@@ -196,28 +231,131 @@ impl HevcReader {
     }
 }
 
-/// YUV (8 or 10 bit, 4:2:0/4:2:2/4:4:4) → RGBA, nearest-neighbour downscale.
-unsafe fn to_rgba(img: *const c_void, time: f64, max_w: usize) -> Picture {
-    let (w, h) = (de265_get_image_width(img, 0) as usize, de265_get_image_height(img, 0) as usize);
-    let mono = de265_get_chroma_format(img) == 0;
-    let (cw, ch) = if mono { (w, h) } else { (de265_get_image_width(img, 1).max(1) as usize, de265_get_image_height(img, 1).max(1) as usize) };
-    let bits = de265_get_bits_per_pixel(img, 0);
-    let (mut sy, mut su, mut sv) = (0i32, 0i32, 0i32);
-    let py = de265_get_image_plane(img, 0, &mut sy);
-    let (pu, pv) = if mono { (py, py) } else { (de265_get_image_plane(img, 1, &mut su), de265_get_image_plane(img, 2, &mut sv)) };
-    let px = |p: *const u8, stride: i32, x: usize, y: usize| -> i32 {
-        if bits > 8 {
-            (*(p.add(y * stride as usize) as *const u16).add(x) >> (bits - 8)) as i32
-        } else {
-            *p.add(y * stride as usize + x) as i32
+/// A view of a YUV picture: libde265's output, or a `SmallFrame`.
+struct Yuv {
+    w: usize,
+    h: usize,
+    cw: usize,
+    ch: usize,
+    mono: bool,
+    /// 8, or 10+ (16-bit samples).
+    bits: i32,
+    planes: [(*const u8, usize); 3],
+    full: bool,
+    matrix: i32,
+}
+
+// Only read, from scoped threads, while the picture is alive.
+unsafe impl Sync for Yuv {}
+
+impl Yuv {
+    unsafe fn of(img: *const c_void) -> Self {
+        let (w, h) = (de265_get_image_width(img, 0) as usize, de265_get_image_height(img, 0) as usize);
+        let mono = de265_get_chroma_format(img) == 0;
+        let (cw, ch) = if mono { (w, h) } else { (de265_get_image_width(img, 1).max(1) as usize, de265_get_image_height(img, 1).max(1) as usize) };
+        let mut planes = [(std::ptr::null(), 0usize); 3];
+        for (c, p) in planes.iter_mut().enumerate() {
+            if mono && c > 0 {
+                continue;
+            }
+            let mut stride = 0i32;
+            let ptr = de265_get_image_plane(img, c as i32, &mut stride);
+            *p = (ptr, stride.max(0) as usize);
         }
-    };
+        if mono {
+            planes[1] = planes[0];
+            planes[2] = planes[0];
+        }
+        Yuv {
+            w,
+            h,
+            cw,
+            ch,
+            mono,
+            bits: de265_get_bits_per_pixel(img, 0),
+            planes,
+            full: de265_get_image_full_range_flag(img) != 0,
+            matrix: de265_get_image_matrix_coefficients(img),
+        }
+    }
+
+    #[inline]
+    fn px(&self, c: usize, x: usize, y: usize) -> i32 {
+        let (p, stride) = self.planes[c];
+        unsafe {
+            if self.bits > 8 {
+                (*(p.add(y * stride) as *const u16).add(x) >> (self.bits - 8)) as i32
+            } else {
+                *p.add(y * stride + x) as i32
+            }
+        }
+    }
+}
+
+/// A decoded picture kept small for playback: 8-bit 4:2:0 at reduced size
+/// (about 1.4 MB at 1280×720), converted to RGBA only when it's shown.
+pub struct SmallFrame {
+    pub time: f64,
+    w: usize,
+    h: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    full: bool,
+    matrix: i32,
+}
+
+impl SmallFrame {
+    /// Nearest-neighbour shrink of a decoded image to at most `max_w` wide.
+    fn from_yuv(src: &Yuv, time: f64, max_w: usize) -> Self {
+        let w = (src.w.min(max_w.max(16))) & !1;
+        let h = (((src.h * w) / src.w.max(1)).max(2)) & !1;
+        let (cw, ch) = (w / 2, h / 2);
+        let mut y = vec![0u8; w * h];
+        for oy in 0..h {
+            let sy = oy * src.h / h;
+            for ox in 0..w {
+                y[oy * w + ox] = src.px(0, ox * src.w / w, sy) as u8;
+            }
+        }
+        let (mut u, mut v) = (vec![128u8; cw * ch], vec![128u8; cw * ch]);
+        if !src.mono {
+            for oy in 0..ch {
+                let sy = (oy * src.ch / ch).min(src.ch - 1);
+                for ox in 0..cw {
+                    let sx = (ox * src.cw / cw).min(src.cw - 1);
+                    u[oy * cw + ox] = src.px(1, sx, sy) as u8;
+                    v[oy * cw + ox] = src.px(2, sx, sy) as u8;
+                }
+            }
+        }
+        SmallFrame { time, w, h, y, u, v, full: src.full, matrix: src.matrix }
+    }
+
+    pub fn picture(&self) -> Picture {
+        let view = Yuv {
+            w: self.w,
+            h: self.h,
+            cw: self.w / 2,
+            ch: self.h / 2,
+            mono: false,
+            bits: 8,
+            planes: [(self.y.as_ptr(), self.w), (self.u.as_ptr(), self.w / 2), (self.v.as_ptr(), self.w / 2)],
+            full: self.full,
+            matrix: self.matrix,
+        };
+        unsafe { convert(&view, self.time, usize::MAX) }
+    }
+}
+
+/// YUV (8 or 10 bit, 4:2:0/4:2:2/4:4:4) → RGBA, nearest-neighbour downscale,
+/// bilinear chroma.
+unsafe fn convert(src: &Yuv, time: f64, max_w: usize) -> Picture {
+    let (w, h, cw, ch, mono) = (src.w, src.h, src.cw.max(1), src.ch.max(1), src.mono);
     // BT.601 for SD-style matrices (5, 6), BT.709 otherwise; limited range unless flagged.
-    let full = de265_get_image_full_range_flag(img) != 0;
-    let m = de265_get_image_matrix_coefficients(img);
-    let (kr, kb) = if m == 5 || m == 6 { (0.299, 0.114) } else { (0.2126, 0.0722) };
+    let (kr, kb) = if src.matrix == 5 || src.matrix == 6 { (0.299, 0.114) } else { (0.2126, 0.0722) };
     let kg = 1.0 - kr - kb;
-    let (ys, cs) = if full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) };
+    let (ys, cs) = if src.full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) };
     let fx = |v: f64| (v * 65536.0).round() as i32;
     let (cy, crv, cgu, cgv, cbu) = (
         fx(ys),
@@ -226,27 +364,20 @@ unsafe fn to_rgba(img: *const c_void, time: f64, max_w: usize) -> Picture {
         fx(cs * 2.0 * (1.0 - kr) * kr / kg),
         fx(cs * 2.0 * (1.0 - kb)),
     );
-    let y0 = if full { 0 } else { 16 };
+    let y0 = if src.full { 0 } else { 16 };
 
     let out_w = w.min(max_w.max(16));
     let out_h = ((h * out_w) / w.max(1)).max(1);
     // Chroma is upsampled bilinearly (left-sited horizontally, centred
     // vertically, as H.264/HEVC 4:2:0 is): smooth colour edges. Rows are
     // converted on several threads.
-    let (hx, hy) = ((w / cw.max(1)).max(1), (h / ch.max(1)).max(1)); // 2 for 4:2:0
-    struct Planes(*const u8, *const u8, *const u8);
-    unsafe impl Sync for Planes {}
-    let planes = Planes(py, pu, pv);
-    let coef = (cy, crv, cgu, cgv, cbu, y0);
+    let (hx, hy) = ((w / cw).max(1), (h / ch).max(1)); // 2 for 4:2:0
     let mut rgba = vec![255u8; out_w * out_h * 4];
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
     let band = out_h.div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         for (bi, chunk) in rgba.chunks_mut(band * out_w * 4).enumerate() {
-            let planes = &planes;
             scope.spawn(move || {
-                let Planes(py, pu, pv) = *planes;
-                let (cy, crv, cgu, cgv, cbu, y0) = coef;
                 // Chroma rows blended vertically, then sampled horizontally.
                 let mut urow = vec![0i32; cw];
                 let mut vrow = vec![0i32; cw];
@@ -258,13 +389,13 @@ unsafe fn to_rgba(img: *const c_void, time: f64, max_w: usize) -> Picture {
                         let (c0, c1) = ((fy >> 8).min(ch - 1), ((fy >> 8) + 1).min(ch - 1));
                         let ay = (fy & 255) as i32;
                         for cx in 0..cw {
-                            urow[cx] = px(pu, su, cx, c0) * (256 - ay) + px(pu, su, cx, c1) * ay;
-                            vrow[cx] = px(pv, sv, cx, c0) * (256 - ay) + px(pv, sv, cx, c1) * ay;
+                            urow[cx] = src.px(1, cx, c0) * (256 - ay) + src.px(1, cx, c1) * ay;
+                            vrow[cx] = src.px(2, cx, c0) * (256 - ay) + src.px(2, cx, c1) * ay;
                         }
                     }
                     for ox in 0..out_w {
                         let x = ox * w / out_w;
-                        let yy = (px(py, sy, x, y) - y0) * cy;
+                        let yy = (src.px(0, x, y) - y0) * cy;
                         let (u, v) = if mono {
                             (0, 0)
                         } else {
@@ -289,4 +420,136 @@ unsafe fn to_rgba(img: *const c_void, time: f64, max_w: usize) -> Picture {
         }
     });
     Picture { time, width: out_w, height: out_h, rgba }
+}
+
+// ------------------------------------------------------------ playback ---
+
+/// Plays a clip faster than one decoder can: each GOP (keyframe to keyframe)
+/// decodes on its own, so several are decoded at once on separate threads,
+/// then handed out in order. Pictures are kept small (`SmallFrame`) while
+/// they wait. Dropping it stops the workers.
+pub struct GopPlayer {
+    rx: std::sync::mpsc::Receiver<SmallFrame>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Lets blocked workers notice `stop`.
+    shared: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl GopPlayer {
+    /// Start at the GOP holding `from`; pictures at most `max_w` wide.
+    pub fn start(path: &Path, from: f64, max_w: usize) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc, Condvar, Mutex};
+
+        let probe = HevcReader::open(path)?;
+        let gops = probe.gops();
+        let first = probe.track.keyframe_before(from);
+        let start_gop = gops.iter().position(|g| g.0 == first).unwrap_or(0);
+        let longest = gops.iter().map(|g| g.1 - g.0).max().unwrap_or(1);
+        drop(probe);
+
+        // Workers: enough to beat real time, bounded by memory (≈600 MB of
+        // waiting pictures at most).
+        let frame_bytes = {
+            let w = max_w.max(16) as f64;
+            w * w * 9.0 / 16.0 * 1.5
+        };
+        let by_memory = (600e6 / (frame_bytes * longest as f64)).floor() as usize;
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let workers = (cores / 3).clamp(1, 4).min(by_memory.max(1)).min(gops.len().max(1));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        // Index of the GOP being played; workers stay at most `workers` ahead.
+        let shared = Arc::new((Mutex::new(start_gop), Condvar::new()));
+        let next = Arc::new(AtomicUsize::new(start_gop));
+        let (done_tx, done_rx) = mpsc::channel::<(usize, Vec<SmallFrame>)>();
+        let gops = Arc::new(gops);
+
+        for _ in 0..workers {
+            let (path, stop, shared, next, done_tx, gops) = (path.to_path_buf(), stop.clone(), shared.clone(), next.clone(), done_tx.clone(), gops.clone());
+            std::thread::Builder::new()
+                .name("hevc-gop".into())
+                .spawn(move || {
+                    let Ok(mut r) = HevcReader::open(&path) else { return };
+                    loop {
+                        let g = next.fetch_add(1, Ordering::SeqCst);
+                        if g >= gops.len() {
+                            return;
+                        }
+                        {
+                            let (lock, cv) = &*shared;
+                            let mut playing = lock.lock().unwrap();
+                            // The GOP being played, plus up to `workers` ahead of it.
+                            while g > *playing + workers && !stop.load(Ordering::Relaxed) {
+                                playing = cv.wait(playing).unwrap();
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (a, b) = gops[g];
+                        r.seek_range(a, b);
+                        let mut frames = Vec::with_capacity(b - a);
+                        while let Some((img, time)) = r.next_image() {
+                            frames.push(SmallFrame::from_yuv(&unsafe { Yuv::of(img) }, time, max_w));
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                        }
+                        if done_tx.send((g, frames)).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        drop(done_tx);
+
+        // Put GOPs back in order and hand out their pictures one by one.
+        let (tx, rx) = mpsc::sync_channel::<SmallFrame>(4);
+        {
+            let (stop, shared, n) = (stop.clone(), shared.clone(), gops.len());
+            std::thread::Builder::new()
+                .name("hevc-order".into())
+                .spawn(move || {
+                    let mut waiting = std::collections::BTreeMap::new();
+                    let mut expect = start_gop;
+                    while expect < n && !stop.load(Ordering::Relaxed) {
+                        while !waiting.contains_key(&expect) {
+                            match done_rx.recv() {
+                                Ok((g, f)) => {
+                                    waiting.insert(g, f);
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        {
+                            let (lock, cv) = &*shared;
+                            *lock.lock().unwrap() = expect;
+                            cv.notify_all();
+                        }
+                        for f in waiting.remove(&expect).unwrap() {
+                            if tx.send(f).is_err() {
+                                return;
+                            }
+                        }
+                        expect += 1;
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Self { rx, stop, shared })
+    }
+
+    /// The next picture in display order (None at the end of the clip).
+    pub fn next(&self) -> Option<SmallFrame> {
+        self.rx.recv().ok()
+    }
+}
+
+impl Drop for GopPlayer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.shared.1.notify_all();
+    }
 }
