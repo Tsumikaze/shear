@@ -1,6 +1,6 @@
 [package]
 name = "shear"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "Lightweight instant-replay clipper for Windows"
 build = "build.rs"
@@ -54,6 +54,7 @@ features = [
 
 [build-dependencies]
 winresource = "0.1"
+cc = "1"
 
 [profile.release]
 opt-level = 3

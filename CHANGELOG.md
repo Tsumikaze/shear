@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.0
+
+- **Louder, clearer mic** (Settings → Audio):
+  - **Mono or stereo:** *Mono* (the default) puts your voice in both ears. If your mic
+    or audio interface only sends sound on one channel (often the left), Shear now
+    uses that channel instead of averaging it with silence, which made it half as loud.
+  - **Auto level** (on by default): brings a quiet voice up to a steady level, up to
+    +20 dB, and turns a loud one down a little. It never boosts background noise while
+    you're not talking.
+  - Your mic volume is applied on top. A soft limiter stops loud moments from
+    clipping, in the mic and in the final mix.
+- **Sound from every speaker and headset:** system audio now records every playback
+  device, not just the Windows default. A media player, browser or game set to other
+  speakers or headphones (in the app or in Windows' volume mixer) is now recorded too.
+  It's on by default and can be switched off (Settings → Audio → *All outputs*).
+- **HEVC clips play in the editor without Microsoft's HEVC extension:** Shear now
+  includes its own HEVC decoder ([libde265](https://github.com/strukturag/libde265)).
+  It's used for thumbnails, hover previews, the editor preview and playback whenever
+  Windows can't decode HEVC itself. It decodes on the CPU, so very high-resolution
+  60 fps clips may skip some frames during playback.
+- **Game folders:** a clip from a game whose name starts a folder's name now goes into
+  that folder, e.g. osu! (lazer) clips into `osu!(lazer)`. The recorder log now notes
+  which game and folder each save used.
+- `shear.exe` now includes the C/C++ runtime, so it needs no Visual C++
+  redistributable.
+
 ## 0.8.1
 
 - **Frame blending is one row now** (Settings → Video): an on/off switch next to a

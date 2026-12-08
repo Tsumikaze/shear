@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 #[path = "src/icon.rs"]
 mod icon;
+#[path = "third_party/libde265/build_de265.rs"]
+mod build_de265;
 
 /// A .ico file with 32-bit BMP images (alpha channel, empty AND mask).
 fn ico(sizes: &[u32]) -> Vec<u8> {
@@ -51,6 +53,8 @@ fn ico(sizes: &[u32]) -> Vec<u8> {
 
 fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
+    // HEVC decoder for the editor (see src/hevc.rs).
+    build_de265::build(std::path::Path::new("third_party/libde265"));
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("shear.ico");
         std::fs::write(&path, ico(&[16, 20, 24, 32, 40, 48, 64, 256])).unwrap();

@@ -43,7 +43,12 @@ impl Player {
                 .name("play-video".into())
                 .spawn(move || {
                     mf_thread_init();
-                    if let Err(e) = unsafe { video_loop(&path, from, until, t0, &stop, &tx, &ctx) } {
+                    let r = if super::media::use_own_hevc(&path) {
+                        own_hevc_loop(&path, from, until, t0, &stop, &tx, &ctx)
+                    } else {
+                        unsafe { video_loop(&path, from, until, t0, &stop, &tx, &ctx) }.map_err(|e| e.to_string())
+                    };
+                    if let Err(e) = r {
                         crate::log::write(&format!("playback video: {e}"));
                     }
                     let _ = tx.send(PlayerEvent::Ended);
@@ -150,6 +155,44 @@ unsafe fn video_loop(
             break;
         }
         match tx.try_send(PlayerEvent::Frame(t, image)) {
+            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Disconnected(_)) => break,
+        }
+        ctx.request_repaint();
+    }
+    Ok(())
+}
+
+/// Playback with Shear's own HEVC decoder (Windows has none installed).
+fn own_hevc_loop(
+    path: &Path,
+    from: f64,
+    until: Option<f64>,
+    t0: Instant,
+    stop: &AtomicBool,
+    tx: &SyncSender<PlayerEvent>,
+    ctx: &egui::Context,
+) -> std::result::Result<(), String> {
+    let mut r = crate::hevc::HevcReader::open(path)?;
+    r.seek(from);
+    let frame = 1.0 / 60.0;
+    while !stop.load(Ordering::Relaxed) {
+        let Some(p) = r.next_picture(3840) else { break };
+        if p.time + frame / 2.0 < from {
+            continue;
+        }
+        if until.is_some_and(|u| p.time >= u) {
+            break;
+        }
+        let due = t0 + Duration::from_secs_f64((p.time - from).max(0.0));
+        if Instant::now() > due + Duration::from_secs_f64(frame * 2.0) {
+            continue; // decoding slower than real time: skip showing this one
+        }
+        if !sleep_until(due, stop) {
+            break;
+        }
+        let t = p.time;
+        match tx.try_send(PlayerEvent::Frame(t, super::media::picture_image(p))) {
             Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => break,
         }

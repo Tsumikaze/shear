@@ -8,7 +8,7 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 
 | | |
 | --- | --- |
-| Latest release | **v0.8.1** (2026-12-05) |
+| Latest release | **v0.9.0** (2026-12-08) |
 | Builds | Every push is built and tested on Windows by GitHub Actions ([build](https://github.com/Tsumikaze/shear/actions/workflows/build.yml)); a new version number publishes a release automatically |
 | Tested on real Windows | **In review.** The main features are confirmed working with v0.3.2 on the developer's PC (i7-12700K, RX 9070 XT, Windows 10); the less critical checks are still open in [#1](https://github.com/Tsumikaze/shear/issues/1) |
 
@@ -16,6 +16,12 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 Development happens in a Linux cloud environment, cross-compiling for Windows:
 - **Compiles** for Windows (MinGW locally, MSVC in CI) with no warnings.
 - **Unit tests:** replay buffer trimming/extension (including extending past the buffer length), game-folder matching, clip-name recognition.
+- **Built-in HEVC decoder:** decoded x265 clips and HEVC clips written by Shear's own
+  muxer, compared with ffmpeg (luma/colour within 3/255 using the same chroma filter),
+  checked exact-frame seeking and forward scrubbing, and measured speed (1440p without
+  WPP: ~22 fps on 4 cloud cores).
+- **Mic processing:** unit tests for mono (one-sided mic), auto level (quiet voice up,
+  silence not boosted) and the limiter.
 - **MP4 output and trimming:** real H.264, HEVC and AV1 streams (+ AAC) generated with
   ffmpeg were pushed through the same code. Results were checked with ffprobe (duration,
   A/V start times) and decoded with ffmpeg with zero errors, including clips with
@@ -35,6 +41,12 @@ tracked in [#1](https://github.com/Tsumikaze/shear/issues/1), which stays open u
 the owner has gone through them.
 
 ## Done
+
+### v0.9.0
+- [x] Mic: mono/stereo, auto level, limiter
+- [x] System audio from every playback device
+- [x] Built-in HEVC decoding (libde265) for thumbnails, hover, editor preview and playback
+- [x] Game folders: prefix matching ("osu!" -> "osu!(lazer)"), save log
 
 ### v0.8.0
 - [x] Better picture quality: video processor in quality mode, encoder quality presets, higher bitrates

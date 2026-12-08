@@ -62,7 +62,7 @@ notifications on. Hover the tray icon to see the recorder's state.
 - **Frame blending** (on by default): on a monitor faster than the clip (e.g. 240 Hz into 60 fps), every refresh is blended into the clip's frames for smooth motion blur. Next to its switch, a dropdown sets how often the screen is sampled: every refresh, or a fixed rate (e.g. *From 240 fps* = four samples per 60 fps frame, or any custom rate)
 - **Codec**: H.264 (plays everywhere), HEVC or AV1 (about 35 % smaller; needs a GPU that encodes them, else H.264 is used)
 - **Quality**: Low / Medium / High / Ultra. The page shows the bitrate and how much RAM the buffer uses.
-- **Audio**: system audio and/or microphone. With both on, clips get the mix plus separate *Game* and *Microphone* tracks. Pick which mic, set its volume, and watch the live level meter to check it works
+- **Audio**: system audio (from every speaker and headset, or only the default one) and/or microphone. With both on, clips get the mix plus separate *Game* and *Microphone* tracks. Pick which mic, set its volume, mono or stereo, and *Auto level* for a steady voice; the live level meter shows it works
 - **Sharing**: your Discord upload limit (10 / 50 / 500 MB presets, or any custom size). *Copy* and *Shrink for Discord* fit clips to it
 - **Cleanup** (off by default): keep clips under a size limit and/or delete clips older
   than N days, oldest first. Only clips made by Shear are touched (older videos from
@@ -114,14 +114,14 @@ restarts. (Versions before 0.5.0 must be updated by hand once.)
 Requires Rust (stable).
 
 ```
-cargo build --release          # on Windows → target\release\shear.exe
+cargo build --release          # on Windows → target\release\shear.exe (needs Visual Studio's C++ tools)
 ```
 
 Cross-compiling from Linux also works:
 
 ```
 rustup target add x86_64-pc-windows-gnu
-sudo apt install gcc-mingw-w64-x86-64
+sudo apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64-posix
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
@@ -136,4 +136,13 @@ src/recorder/          tray, hotkey, capture pipeline
   buffer.rs            in-memory replay buffer
   mux.rs               MP4 writer (H.264 / HEVC / AV1 + AAC)
 src/ui/                the window (egui): clips library + settings
+src/hevc.rs            built-in HEVC decoding for the editor (libde265)
+third_party/libde265/  the HEVC decoder's source (LGPL-3.0)
 ```
+
+## License
+
+Shear is MIT licensed (see `LICENSE`). It includes
+[libde265](https://github.com/strukturag/libde265) (LGPL-3.0, `third_party/libde265/COPYING`),
+compiled from the source in this repository, so you can rebuild `shear.exe` with a
+modified version of it.

@@ -48,7 +48,16 @@ impl Library {
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 }
                 while let Ok(path) = worker_rx.recv() {
-                    let image = shell_thumbnail(&path);
+                    // Explorer can't make thumbnails of HEVC clips without
+                    // Microsoft's extension: decode a frame ourselves then.
+                    let image = shell_thumbnail(&path).or_else(|| {
+                        if !super::media::use_own_hevc(&path) {
+                            return None;
+                        }
+                        let mut r = crate::hevc::HevcReader::open(&path).ok()?;
+                        let t = (r.duration() * 0.1).min(1.0);
+                        r.picture_at(t, false, 320).map(super::media::picture_image)
+                    });
                     let duration = mp4_duration(&path);
                     if worker_tx.send(Loaded { path, image, duration }).is_err() {
                         break;

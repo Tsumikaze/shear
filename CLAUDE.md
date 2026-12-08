@@ -11,7 +11,7 @@ The crate refuses to compile on non-Windows targets (`compile_error!` in `src/ma
 ```bash
 # one-time setup on Linux
 rustup target add x86_64-pc-windows-gnu
-apt-get install -y gcc-mingw-w64-x86-64
+apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64-posix
 
 cargo check --target x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu   # -> target/x86_64-pc-windows-gnu/release/shear.exe
@@ -19,13 +19,15 @@ cargo build --release --target x86_64-pc-windows-gnu   # -> target/x86_64-pc-win
 
 On Windows, `cargo build --release` and `cargo test --release` work directly. A single test runs with `cargo test --release trims_to_window_on_keyframes`.
 
-Unit tests live in `src/recorder/buffer.rs`, `src/game_match.rs`, `src/clipmeta.rs`, `src/sha256.rs` and `src/release.rs`. These files, plus `src/clipfile.rs`, `src/mp4w.rs`, `src/recorder/mux.rs` and `src/cleanup.rs`, use no Windows APIs, but they sit in a Windows-only crate, so on Linux:
+Unit tests live in `src/recorder/buffer.rs`, `src/game_match.rs`, `src/clipmeta.rs`, `src/sha256.rs`, `src/release.rs` and `src/recorder/micproc.rs`. These files, plus `src/clipfile.rs`, `src/mp4w.rs`, `src/recorder/mux.rs` and `src/cleanup.rs`, use no Windows APIs, but they sit in a Windows-only crate, so on Linux:
 - `cargo test --target x86_64-pc-windows-gnu --no-run` only checks that the tests compile.
 - To run them, include those files with `#[path]` in a scratch crate, with tiny stubs for `crate::win` / `crate::log` where needed.
 
 The same `#[path]` approach tests `recorder/mux.rs` and `clipfile.rs` (trim) against real H.264/HEVC/AV1 + AAC files made with ffmpeg (`libx264`, `libx265`, `libsvtav1`), checking the results with ffprobe and an `ffmpeg -f null` decode. Split raw AV1 streams by walking OBUs, never by byte-pattern search. CI (`.github/workflows/build.yml`, `windows-latest`) runs `cargo test --release` and the MSVC build on every push.
 
 Debug builds keep a console and echo the log to stderr. Release builds use the `windows` subsystem and only log to `%APPDATA%\shear\{recorder,ui}.log`.
+
+`build.rs` also compiles the bundled HEVC decoder (`third_party/libde265`, LGPL-3.0, C++) with the `cc` crate via `third_party/libde265/build_de265.rs` (decoder only: `en265.cc` and `encoder/` aren't compiled). `.cargo/config.toml` links the C/C++ runtimes statically (`+crt-static`) and points the GNU target at MinGW's posix-thread g++. The same `build_de265::build` works natively on Linux, so `src/hevc.rs` can be tested in a scratch crate with `#[path]` includes of `mp4w.rs`, `clipfile.rs` and `hevc.rs`.
 
 ## Releases
 
@@ -63,6 +65,8 @@ Work happens on `claude/clipping-program-rust-cpp-fyfxy6`. `main` is the repo's 
   - The video processor runs with `D3D11_VIDEO_USAGE_OPTIMAL_QUALITY`, and `CODECAPI_AVEncCommonQualityVsSpeed` comes from `Quality::quality_vs_speed()`.
   - Encoders that don't provide output samples get one reused scratch sample (flags and length cleared before each `ProcessOutput`).
 - `audio.rs` (one thread): WASAPI loopback plus an optional mic, polled every 10 ms.
+  - With `Config::all_outputs`, every active playback device gets a loopback of its own (`extra` sources, re-synced every 3 s against `audiodev::speaker_ids()`); they all go into the game track.
+  - The mic runs through `micproc.rs` (pure, unit-tested) before mixing: mono (uses the live channel of a one-sided mic), auto level, the user's volume, then a soft limiter. Mono and auto level are `Arc<AtomicBool>`s updated live, like the volume. The mix gets the same limiter when there's more than one source.
   - The mic is `Config::mic_device` (an MMDevice id, opened through `audiodev.rs`), or Windows' default when that's `None`. If the chosen mic is missing it falls back to the default and retries every 3 s. Its volume is an `Arc<AtomicU32>` (percent) that `reload()` updates live, so it isn't part of `capture_key()`.
   - Each source's `describe()` feeds the sidebar status. It reports privacy blocks (`E_ACCESSDENIED`), missing devices, and mics that delivered only exact zeros (muted or blocked).
   - Each packet is placed on the timeline by its **QPC capture timestamp** (`Clock`), not by arrival time. This keeps sync when loopback is silent or a device starts late.
@@ -82,7 +86,7 @@ Work happens on `claude/clipping-program-rust-cpp-fyfxy6`. `main` is the repo's 
   - A hotkey press within 1.5 s of the last is ignored. Within 10 s it extends the previous clip's snapshot and replaces that file. A timer drops the held snapshot afterwards.
   - Worker threads reach the window through `post()` and the `HWND_RAW` global.
 - `game.rs`: works out where a clip goes. It tracks the last non-shell foreground window (`SetWinEventHook`), then gathers candidate names: window title, exe `ProductName`/`FileDescription`, store install folder, exe stem.
-  - `game_match.rs` (pure logic) fuzzy-matches those names against the clips folder's subfolders.
+  - `game_match.rs` (pure logic) fuzzy-matches those names against the clips folder's subfolders: exact, contains (≥4 chars) or prefix (≥3 chars, "osu!" → "osu!(lazer)"). `clip_path` logs the detected game and matched folder.
   - When saving from the tray or the Shear window, it uses the remembered game.
 
 ### Renamed from ezclip (`migrate.rs`)
@@ -109,6 +113,7 @@ The project was called ezclip until 0.6.0. These legacy names are still delibera
 - `player.rs`: playback in the trim editor. A video thread (source reader with advanced video processing → RGB32 at ≤960×540, frames shown when due, late frames dropped) and an audio thread (source reader → 48 kHz float → WASAPI render with AUTOCONVERTPCM) share one start `Instant`. Dropping the `Player` stops both.
 - `editor.rs`: the editor (`Page::Editor`), opened by clicking a clip (`ClipAction::Edit(path, autoplay)`; `External` opens Windows' player). Frames are decoded at native size (≤4K) and uploaded with mipmaps; the player's frame channel is bounded (2). Works for any codec; when Windows can't decode a preview (HEVC/AV1 without Microsoft's extensions), it says so over the picture. Space or the Play button plays from the playhead, *Play selection* plays start→end, and touching the timeline pauses. Trim and shrink jobs run on threads and report back over channels drained in `App::pump_jobs`.
 - `waveform.rs`: decodes every audio track on a worker (source reader, float PCM) into (peak, RMS) at 100 values per second, and paints one mesh per lane under the timeline. For Shear's separate-track clips the mix lane is skipped.
+- HEVC without Microsoft's extension: `media::use_own_hevc()` (clip is HEVC and `MFTEnumEx` finds no HEVC decoder, checked once) switches `FrameGrabber`/`HoverGrabber` (`AnyReader`), playback (`player::own_hevc_loop`) and clip thumbnails to `hevc::HevcReader`. It reads samples and `hvcC` via `clipfile::video_track_data`, decodes with libde265 (worker threads), and converts YUV→RGBA on several threads with bilinear chroma. Exact seeks continue forward within a GOP instead of restarting at the keyframe.
 - `micmeter.rs`: the live mic level in Settings. It's a separate WASAPI capture of the selected device that runs only while Settings is open with the mic on, and is dropped otherwise.
 - `mod.rs` also holds the update state machine (`Upd`/`UpdMsg`): an automatic check when the window opens if `check_updates` is on, a green sidebar button when an update is available, and the Updates row in General.
 - `theme.rs` / `widgets.rs`: the black theme loads Segoe UI from `C:\Windows\Fonts` when available. It provides custom chips, a toggle, cards and `setting_row`.
