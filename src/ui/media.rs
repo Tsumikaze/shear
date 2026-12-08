@@ -506,20 +506,20 @@ pub fn shrink(src: PathBuf, limit_mb: u32, tx: Sender<ShrinkUpdate>, ctx: egui::
         .unwrap();
 }
 
-/// "Export for X / Twitter" on a background thread: an H.264 copy that X
+/// "Export for Twitter" on a background thread: an H.264 copy that Twitter
 /// accepts. Reports through the shrink channel (the UI tells them apart).
-pub fn export_x(src: PathBuf, tx: Sender<ShrinkUpdate>, ctx: egui::Context) {
+pub fn export_twitter(src: PathBuf, tx: Sender<ShrinkUpdate>, ctx: egui::Context) {
     std::thread::Builder::new()
-        .name("export-x".into())
+        .name("export-twitter".into())
         .spawn(move || {
             mf_thread_init();
             let progress = |f: f32| {
                 let _ = tx.send(ShrinkUpdate::Progress(src.clone(), f));
                 ctx.request_repaint();
             };
-            let r = export_x_blocking(&src, &progress);
+            let r = export_twitter_blocking(&src, &progress);
             if let Err(e) = &r {
-                crate::log::write(&format!("export for X {}: {e}", src.display()));
+                crate::log::write(&format!("export for Twitter {}: {e}", src.display()));
             }
             let _ = tx.send(ShrinkUpdate::Done(src.clone(), r));
             ctx.request_repaint();
@@ -527,8 +527,8 @@ pub fn export_x(src: PathBuf, tx: Sender<ShrinkUpdate>, ctx: egui::Context) {
         .unwrap();
 }
 
-/// X's limits: H.264 High + AAC-LC, at most 1920×1200 and 60 fps, 512 MB.
-fn export_x_blocking(src: &Path, progress: &dyn Fn(f32)) -> std::result::Result<PathBuf, String> {
+/// Twitter's limits: H.264 High + AAC-LC, at most 1920×1200 and 60 fps, 512 MB.
+fn export_twitter_blocking(src: &Path, progress: &dyn Fn(f32)) -> std::result::Result<PathBuf, String> {
     let codec_hint = || match crate::clipfile::quick_info(src) {
         Some(q) if q.codec_name() == "AV1" => " (AV1 clips need Microsoft's free \"AV1 Video Extension\" to be decoded)".to_string(),
         _ => String::new(),
@@ -540,16 +540,16 @@ fn export_x_blocking(src: &Path, progress: &dyn Fn(f32)) -> std::result::Result<
     let out_h = ((h as f64 * scale) as u32).max(2) & !1;
     let step = fps.div_ceil(60).max(1);
     let out_fps = (fps / step).max(1);
-    // Sharp, but well inside X's 512 MB.
+    // Sharp, but well inside Twitter's 512 MB.
     let quality = (out_w as f64 * out_h as f64 * out_fps as f64 * 0.12).clamp(5e6, 25e6);
     let budget = 512e6 * 8.0 * 0.9 / secs - 128_000.0;
     let video_bps = quality.min(budget);
     if video_bps < 500_000.0 {
-        return Err(format!("{secs:.0} s is too long for X's 512 MB limit, trim it first"));
+        return Err(format!("{secs:.0} s is too long for Twitter's 512 MB limit, trim it first"));
     }
     let p = Plan { width: out_w, height: out_h, fps: out_fps, step, video_bps: video_bps as u32, audio_bytes_per_sec: 16_000 };
     let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let dst = src.with_file_name(format!("{stem} (X).mp4"));
+    let dst = src.with_file_name(format!("{stem} (Twitter).mp4"));
     let tmp = dst.with_extension("mp4.part");
     unsafe { encode(src, &tmp, &p, dur, progress) }.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
