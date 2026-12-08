@@ -179,7 +179,9 @@ fn own_hevc_loop(
     tx: &SyncSender<PlayerEvent>,
     ctx: &egui::Context,
 ) -> std::result::Result<(), String> {
-    let player = crate::hevc::GopPlayer::start(path, from, 1920, super::media::background_priority)?;
+    let player = crate::hevc::GopPlayer::start(path, from, 1280, super::media::background_priority)?;
+    // This thread converts and paces pictures; the window comes first.
+    super::media::background_priority();
     let frame = 1.0 / 60.0;
     let mut shown = 0usize;
     let mut dropped = 0usize;

@@ -388,7 +388,7 @@ unsafe fn convert(src: &Yuv, time: f64, max_w: usize) -> Picture {
     // converted on several threads.
     let (hx, hy) = ((w / cw).max(1), (h / ch).max(1)); // 2 for 4:2:0
     let mut rgba = vec![255u8; out_w * out_h * 4];
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 2);
     let band = out_h.div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         for (bi, chunk) in rgba.chunks_mut(band * out_w * 4).enumerate() {

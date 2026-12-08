@@ -285,7 +285,8 @@ impl AnyReader {
     fn grab(&mut self, seconds: f64, exact: bool, max_w: usize) -> Option<egui::ColorImage> {
         match self {
             Self::Mf(r) => r.grab(seconds, exact, max_w).ok(),
-            Self::Hevc(h) => h.picture_at(seconds, exact, max_w).map(picture_image),
+            // CPU decoding: keep previews at most 1920 px wide.
+            Self::Hevc(h) => h.picture_at(seconds, exact, max_w.min(1920)).map(picture_image),
         }
     }
 }
