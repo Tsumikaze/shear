@@ -21,6 +21,8 @@ pub struct Clip {
     pub modified: SystemTime,
     pub size: u64,
     pub duration: Option<f64>,
+    /// HEVC video (can be converted to AV1).
+    pub hevc: bool,
     pub thumb: Option<egui::TextureHandle>,
     requested: bool,
 }
@@ -29,6 +31,7 @@ pub struct Loaded {
     path: PathBuf,
     image: Option<egui::ColorImage>,
     duration: Option<f64>,
+    hevc: bool,
 }
 
 pub struct Library {
@@ -59,8 +62,10 @@ impl Library {
                         let t = (r.duration() * 0.1).min(1.0);
                         r.picture_at(t, false, 320).map(super::media::picture_image)
                     });
-                    let duration = mp4_duration(&path);
-                    if worker_tx.send(Loaded { path, image, duration }).is_err() {
+                    let info = crate::clipfile::quick_info(&path);
+                    let duration = info.as_ref().map(|q| q.duration).filter(|d| *d > 0.0);
+                    let hevc = info.is_some_and(|q| q.codec_name() == "HEVC");
+                    if worker_tx.send(Loaded { path, image, duration, hevc }).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -106,6 +111,7 @@ impl Library {
                         modified,
                         size,
                         duration: None,
+                        hevc: false,
                         thumb: None,
                         requested: false,
                     }),
@@ -128,6 +134,7 @@ impl Library {
         while let Ok(l) = self.rx.try_recv() {
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == l.path) {
                 c.duration = l.duration;
+                c.hevc = l.hevc;
                 c.thumb = l.image.map(|img| ctx.load_texture(c.path.to_string_lossy(), img, egui::TextureOptions::LINEAR));
             }
         }
@@ -140,10 +147,6 @@ impl Library {
     pub fn total_size(&self) -> u64 {
         self.clips.iter().map(|c| c.size).sum()
     }
-}
-
-fn mp4_duration(path: &Path) -> Option<f64> {
-    crate::clipfile::quick_info(path).map(|q| q.duration).filter(|d| *d > 0.0)
 }
 
 fn shell_thumbnail(path: &Path) -> Option<egui::ColorImage> {

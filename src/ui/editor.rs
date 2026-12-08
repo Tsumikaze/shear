@@ -24,6 +24,8 @@ pub enum EditorAction {
     Back,
     SaveCopy(f64, f64),
     Replace(f64, f64),
+    /// Re-encode this (HEVC) clip to AV1.
+    ConvertAv1,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -358,6 +360,9 @@ impl Editor {
                 );
                 if ui.link(RichText::new("Get the free AV1 extension").size(12.0)).clicked() {
                     crate::win::open_url("ms-windows-store://pdp/?ProductId=9MVZQVXJBQ9V");
+                }
+                if !self.busy && button(ui, "Convert this clip to AV1").on_hover_text("Re-encodes the video on your GPU; sound is kept as is. The HEVC original goes to the Recycle Bin.").clicked() {
+                    action = EditorAction::ConvertAv1;
                 }
             });
         }

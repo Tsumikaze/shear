@@ -15,6 +15,7 @@ use clips::Library;
 use editor::{Editor, EditorAction};
 use media::{FrameGrabber, HoverGrabber, ShrinkUpdate, HOVER_FRAMES};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Sense, Vec2};
 use std::path::PathBuf;
@@ -106,6 +107,12 @@ struct App {
     shrink_limits: HashMap<PathBuf, u32>,
     shrink_tx: Sender<ShrinkUpdate>,
     shrink_rx: Receiver<ShrinkUpdate>,
+    // "Convert to AV1": one clip at a time, the rest queued
+    converting: Option<Converting>,
+    convert_queue: std::collections::VecDeque<PathBuf>,
+    convert_counts: (usize, usize), // done, total in this batch
+    convert_tx: Sender<ConvertUpdate>,
+    convert_rx: Receiver<ConvertUpdate>,
     cleanup_preview: Option<(String, bool)>,
     // hover scrubbing
     hover: Option<HoverGrabber>,
@@ -159,6 +166,7 @@ impl App {
         let (trim_tx, trim_rx) = channel();
         let (upd_tx, upd_rx) = channel();
         let (shrink_tx, shrink_rx) = channel();
+        let (convert_tx, convert_rx) = channel();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             search: String::new(),
@@ -174,6 +182,11 @@ impl App {
             shrink_limits: HashMap::new(),
             shrink_tx,
             shrink_rx,
+            converting: None,
+            convert_queue: Default::default(),
+            convert_counts: (0, 0),
+            convert_tx,
+            convert_rx,
             cleanup_preview: None,
             hover: None,
             hover_frames: HashMap::new(),
@@ -382,6 +395,7 @@ impl App {
                 }
             });
         });
+        self.convert_status(ui);
         let n = self.lib.clips.len();
         let visible = self.visible_clips();
         let shown = if visible.len() == n { format!("{n} clip{}", if n == 1 { "" } else { "s" }) } else { format!("{} of {n} clips", visible.len()) };
@@ -577,7 +591,9 @@ impl App {
         });
 
         let favorite = c.favorite;
+        let hevc = c.hevc;
         let shrink_progress = self.shrinking.get(&path).copied();
+        let convert_progress = self.converting.as_ref().filter(|c| c.path == path).map(|c| c.progress);
         let limit = self.cfg.discord_limit_mb;
         // Actions (right side): the two common ones visible, the rest in a menu.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -600,7 +616,7 @@ impl App {
                     egui::PopupCloseBehavior::CloseOnClick,
                     |ui| {
                         ui.set_min_width(170.0);
-                        if let Some(a) = clip_menu(ui, &path, favorite, limit) {
+                        if let Some(a) = clip_menu(ui, &path, favorite, limit, hevc) {
                             act = Some(a);
                         }
                     },
@@ -622,12 +638,16 @@ impl App {
                 ui.add(egui::ProgressBar::new(p).desired_width(90.0).desired_height(6.0));
                 ui.label(RichText::new("Shrinking").size(12.0).color(TEXT_DIM));
             }
+            if let Some(p) = convert_progress {
+                ui.add(egui::ProgressBar::new(p).desired_width(90.0).desired_height(6.0));
+                ui.label(RichText::new("Converting to AV1").size(12.0).color(TEXT_DIM));
+            }
         });
 
         // Right-click anywhere on the row: same menu.
         row_resp.context_menu(|ui| {
             ui.set_min_width(170.0);
-            if let Some(a) = clip_menu(ui, &path, favorite, limit) {
+            if let Some(a) = clip_menu(ui, &path, favorite, limit, hevc) {
                 act = Some(a);
             }
         });
@@ -691,6 +711,7 @@ impl App {
                 self.page = Page::Editor;
             }
             ClipAction::External(p) => win::open_path(&p),
+            ClipAction::ConvertAv1(paths) => self.queue_convert(paths),
             ClipAction::Shrink(p, mb) => {
                 if !self.shrinking.contains_key(&p) {
                     self.shrinking.insert(p.clone(), 0.0);
@@ -886,6 +907,25 @@ impl App {
                     let opts: Vec<(Codec, String)> = Codec::ALL.iter().rev().map(|c| (*c, c.label().to_string())).collect();
                     changed |= chips(ui, &mut self.cfg.codec, &opts);
                 });
+                let hevc: Vec<PathBuf> = self.lib.clips.iter().filter(|c| c.hevc).map(|c| c.path.clone()).collect();
+                if !hevc.is_empty() || self.converting.is_some() {
+                    divider(ui);
+                    let desc = format!(
+                        "{} HEVC clip{} · re-encoded to AV1 on your GPU, sound kept as is, originals to the Recycle Bin",
+                        hevc.len(),
+                        if hevc.len() == 1 { "" } else { "s" }
+                    );
+                    let mut start = false;
+                    setting_row(ui, "Convert old HEVC clips", &desc, |ui| {
+                        if self.converting.is_none() && !hevc.is_empty() && primary_button(ui, "Convert all to AV1", 170.0).clicked() {
+                            start = true;
+                        }
+                    });
+                    if start {
+                        self.queue_convert(hevc);
+                    }
+                    self.convert_status(ui);
+                }
                 divider(ui);
                 setting_row(ui, "Quality", "Higher = sharper, larger files", |ui| {
                     let opts: Vec<(Quality, String)> = Quality::ALL.iter().rev().map(|q| (*q, q.label().to_string())).collect();
@@ -1200,6 +1240,10 @@ impl App {
                 self.editor = None;
                 self.page = Page::Clips;
             }
+            EditorAction::ConvertAv1 => {
+                let p = ed.path.clone();
+                self.queue_convert(vec![p]);
+            }
             act => {
                 let replace = matches!(act, EditorAction::Replace(..));
                 let (EditorAction::SaveCopy(start, end) | EditorAction::Replace(start, end)) = act else { return };
@@ -1249,8 +1293,9 @@ impl App {
         }
     }
 
-    /// Results from background trim / shrink jobs.
+    /// Results from background trim / shrink / convert jobs.
     fn pump_jobs(&mut self) {
+        self.pump_convert();
         while let Ok(r) = self.trim_rx.try_recv() {
             match r {
                 Ok((_, replaced)) => {
@@ -1292,6 +1337,112 @@ impl App {
                     self.lib.scan(&self.cfg.clips_dir);
                 }
             }
+        }
+    }
+
+    // ---------------------------------------------------- convert to AV1 --
+
+    fn queue_convert(&mut self, paths: Vec<PathBuf>) {
+        let mut added = 0;
+        for p in paths {
+            let busy = self.converting.as_ref().is_some_and(|c| c.path == p);
+            if !busy && !self.convert_queue.contains(&p) {
+                self.convert_queue.push_back(p);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            return;
+        }
+        self.convert_counts.1 += added;
+        self.toast(if added == 1 { "Converting to AV1…".to_string() } else { format!("Converting {added} clips to AV1…") });
+        self.next_convert();
+    }
+
+    fn next_convert(&mut self) {
+        if self.converting.is_some() {
+            return;
+        }
+        let Some(path) = self.convert_queue.pop_front() else {
+            self.convert_counts = (0, 0);
+            return;
+        };
+        // The clip is about to be replaced: let go of every handle on it.
+        if self.editor.as_ref().is_some_and(|e| e.path == path) {
+            self.editor = None;
+            self.page = Page::Clips;
+        }
+        self.grabber = None;
+        self.hover = None;
+        self.hover_frames.remove(&path);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.converting = Some(Converting { path: path.clone(), progress: 0.0, cancel: cancel.clone() });
+        let (tx, ctx) = (self.convert_tx.clone(), self.ctx.clone());
+        std::thread::Builder::new()
+            .name("convert".into())
+            .spawn(move || {
+                media::mf_thread_init();
+                let progress = |f: f32| {
+                    let _ = tx.send(ConvertUpdate::Progress(f));
+                    ctx.request_repaint();
+                };
+                let r = crate::convert::hevc_to_av1(&path, &cancel, &progress);
+                if let Err(e) = &r {
+                    crate::log::write(&format!("convert {}: {e}", path.display()));
+                }
+                let _ = tx.send(ConvertUpdate::Done(path, r));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn cancel_convert(&mut self) {
+        self.convert_queue.clear();
+        if let Some(c) = &self.converting {
+            c.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn pump_convert(&mut self) {
+        while let Ok(u) = self.convert_rx.try_recv() {
+            match u {
+                ConvertUpdate::Progress(f) => {
+                    if let Some(c) = self.converting.as_mut() {
+                        c.progress = f;
+                    }
+                }
+                ConvertUpdate::Done(p, r) => {
+                    self.converting = None;
+                    self.convert_counts.0 += 1;
+                    let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    match r {
+                        Ok(_) => self.toast(format!("{name}: converted to AV1")),
+                        Err(e) if e == "cancelled" => self.toast("Conversion cancelled"),
+                        Err(e) => self.toast(format!("Couldn't convert {name}: {e}")),
+                    }
+                    self.lib.scan(&self.cfg.clips_dir);
+                    self.next_convert();
+                }
+            }
+        }
+    }
+
+    /// Progress line for a running batch (clips page and Settings).
+    fn convert_status(&mut self, ui: &mut egui::Ui) {
+        let Some(c) = &self.converting else { return };
+        let name = c.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let (done, total) = self.convert_counts;
+        let progress = c.progress;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Converting to AV1 ({} of {total}): {name}", done + 1)).size(12.5).color(TEXT_DIM));
+            ui.add(egui::ProgressBar::new(progress).desired_width(140.0).desired_height(6.0).show_percentage());
+            if button(ui, "Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        if cancel {
+            self.cancel_convert();
         }
     }
 
@@ -1501,7 +1652,7 @@ impl App {
 }
 
 /// The full clip menu, used by the "···" button and right-click.
-fn clip_menu(ui: &mut egui::Ui, path: &std::path::Path, favorite: bool, limit_mb: u32) -> Option<ClipAction> {
+fn clip_menu(ui: &mut egui::Ui, path: &std::path::Path, favorite: bool, limit_mb: u32, hevc: bool) -> Option<ClipAction> {
     let mut act = None;
     let p = || path.to_path_buf();
     if ui.button("Open in editor").clicked() {
@@ -1531,6 +1682,9 @@ fn clip_menu(ui: &mut egui::Ui, path: &std::path::Path, favorite: bool, limit_mb
             }
         }
     });
+    if hevc && ui.button("Convert to AV1").on_hover_text("Plays smoothly everywhere; sound is kept as is. The HEVC original goes to the Recycle Bin.").clicked() {
+        act = Some(ClipAction::ConvertAv1(vec![p()]));
+    }
     if ui.button(if favorite { "Remove from favourites" } else { "Add to favourites" }).clicked() {
         act = Some(ClipAction::Favorite(p(), !favorite));
     }
@@ -1577,12 +1731,25 @@ fn star_button(ui: &mut egui::Ui, on: bool) -> egui::Response {
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+struct Converting {
+    path: PathBuf,
+    progress: f32,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum ConvertUpdate {
+    Progress(f32),
+    Done(PathBuf, Result<PathBuf, String>),
+}
+
 enum ClipAction {
     /// Open in Shear's editor; `true` = start playing right away.
     Edit(PathBuf, bool),
     /// Open in Windows' default video player.
     External(PathBuf),
     Shrink(PathBuf, u32),
+    /// Re-encode HEVC clips to AV1 (queued, one at a time).
+    ConvertAv1(Vec<PathBuf>),
     Favorite(PathBuf, bool),
     Copy(PathBuf),
     CopyOriginal(PathBuf),
