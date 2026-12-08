@@ -10,7 +10,6 @@ pub const TICKS: i64 = 10_000_000;
 pub enum VideoCodec {
     #[default]
     H264,
-    Hevc,
     Av1,
 }
 
@@ -19,7 +18,6 @@ impl VideoCodec {
     fn required_params(self) -> &'static [u8] {
         match self {
             VideoCodec::H264 => &[7, 8],       // SPS, PPS
-            VideoCodec::Hevc => &[32, 33, 34], // VPS, SPS, PPS
             VideoCodec::Av1 => &[1],           // sequence header OBU
         }
     }
@@ -53,7 +51,7 @@ pub struct Snapshot {
     /// One list per audio track (see `Inner::audio`).
     pub audio: Vec<Vec<Packet>>,
     pub codec: VideoCodec,
-    /// H.264: [SPS, PPS] · HEVC: [VPS, SPS, PPS] · AV1: [sequence header OBU]
+    /// H.264: [SPS, PPS] · AV1: [sequence header OBU]
     pub params: Vec<Vec<u8>>,
     pub width: u32,
     pub height: u32,
@@ -73,15 +71,6 @@ fn inspect(codec: VideoCodec, data: &[u8], clean_point: bool) -> (bool, Vec<(u8,
                 match nal[0] & 0x1F {
                     5 => key = true,
                     t @ (7 | 8) => params.push((t, nal.to_vec())),
-                    _ => {}
-                }
-            }
-        }
-        VideoCodec::Hevc => {
-            for nal in nal_units(data) {
-                match (nal[0] >> 1) & 0x3F {
-                    16..=21 => key = true, // IRAP: BLA / IDR / CRA
-                    t @ (32..=34) => params.push((t, nal.to_vec())),
                     _ => {}
                 }
             }

@@ -1,13 +1,8 @@
-# Link the C/C++ runtimes statically (the bundled HEVC decoder is C++), so
-# shear.exe stays a single file that needs no Visual C++ / MinGW runtime DLLs.
+# Link the C runtime statically, so shear.exe stays a single file that needs
+# no Visual C++ / MinGW runtime DLLs.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "target-feature=+crt-static"]
 
-# Cross-compiling from Linux: MinGW's posix-thread g++ builds the bundled
-# libde265 (it uses std::mutex / std::thread).
-[env]
-CXX_x86_64_pc_windows_gnu = "x86_64-w64-mingw32-g++-posix"
-CC_x86_64_pc_windows_gnu = "x86_64-w64-mingw32-gcc-posix"

@@ -348,53 +348,6 @@ pub fn probe(path: &Path) -> Result<ClipInfo> {
     Ok(ClipInfo { duration: v.end_secs(), keyframes })
 }
 
-/// One coded video frame inside the file.
-#[derive(Clone, Copy, Debug)]
-pub struct VideoSample {
-    /// Presentation time in seconds.
-    pub time: f64,
-    pub offset: u64,
-    pub size: u32,
-    pub key: bool,
-}
-
-/// What a decoder needs to play the video track by itself: the codec, its
-/// configuration record and where every frame is.
-pub struct VideoTrackData {
-    pub fourcc: [u8; 4],
-    pub width: u32,
-    pub height: u32,
-    /// The `hvcC` / `avcC` / `av1C` box contents.
-    pub config: Vec<u8>,
-    /// Frames in decode order.
-    pub samples: Vec<VideoSample>,
-}
-
-impl VideoTrackData {
-    /// HEVC: (NAL length size, VPS/SPS/PPS/SEI NALs) from `hvcC`.
-    pub fn hevc_params(&self) -> Option<(usize, Vec<Vec<u8>>)> {
-        let c = &self.config;
-        let len_size = (*c.get(21)? & 3) as usize + 1;
-        let mut i = 23;
-        let mut nals = Vec::new();
-        for _ in 0..*c.get(22)? {
-            let n = u16::from_be_bytes([*c.get(i + 1)?, *c.get(i + 2)?]) as usize;
-            i += 3;
-            for _ in 0..n {
-                let l = u16::from_be_bytes([*c.get(i)?, *c.get(i + 1)?]) as usize;
-                nals.push(c.get(i + 2..i + 2 + l)?.to_vec());
-                i += 2 + l;
-            }
-        }
-        Some((len_size, nals))
-    }
-
-    /// Index of the keyframe at or before `t` seconds (in decode order).
-    pub fn keyframe_before(&self, t: f64) -> usize {
-        self.samples.iter().enumerate().filter(|(_, s)| s.key && s.time <= t + 1e-6).map(|(i, _)| i).last().unwrap_or(0)
-    }
-}
-
 /// One AAC frame inside the file.
 #[derive(Clone, Copy, Debug)]
 pub struct AudioSample {
@@ -502,33 +455,6 @@ pub fn audio_track_data(path: &Path) -> Result<Vec<AudioTrackData>> {
         });
     }
     Ok(out)
-}
-
-/// The video track's frames and codec configuration (for Shear's own decoder).
-pub fn video_track_data(path: &Path) -> Result<VideoTrackData> {
-    let mut f = io("open clip", File::open(path))?;
-    let tracks = read_tracks(&mut f)?;
-    let v = video_track(&tracks)?;
-    let Kind::Video { width, height } = v.kind else { return Err("clip has no video".into()) };
-    // stsd: version/flags, entry count, then the sample entry box.
-    let stsd = child(&v.stsd, b"stsd").unwrap_or(&v.stsd[8..]);
-    let entry = stsd.get(8..).ok_or("bad stsd")?;
-    let fourcc: [u8; 4] = entry.get(4..8).ok_or("bad stsd")?.try_into().unwrap();
-    // Visual sample entry: 8-byte box header + 78 bytes of fields, then boxes.
-    let size = u32::from_be_bytes(entry[..4].try_into().unwrap()) as usize;
-    let inner = entry.get(8 + 78..size.min(entry.len())).ok_or("bad sample entry")?;
-    let config = children(inner)
-        .into_iter()
-        .find(|(k, _)| matches!(k, b"hvcC" | b"avcC" | b"av1C"))
-        .map(|(_, v)| v.to_vec())
-        .ok_or("no codec configuration")?;
-    let samples = (0..v.dts.len())
-        .map(|i| {
-            let pts = v.dts[i] as i64 + v.ctts.as_ref().map(|c| c[i] as i64).unwrap_or(0);
-            VideoSample { time: pts.max(0) as f64 / v.timescale.max(1) as f64, offset: v.offsets[i], size: v.sizes[i], key: v.is_sync(i) }
-        })
-        .collect();
-    Ok(VideoTrackData { fourcc, width, height, config, samples })
 }
 
 /// Keyframe-accurate lossless cut: the result starts at the last keyframe at

@@ -447,7 +447,7 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
         let bitrate = (p.quality.bitrate(ow, oh, p.fps) as f64 * codec.bitrate_factor()) as u32;
         VideoSettings { width: ow, height: oh, fps: p.fps, bitrate, codec, quality_vs_speed: p.quality.quality_vs_speed() }
     };
-    // HEVC/AV1 need a hardware encoder; if there isn't one, record H.264.
+    // AV1 needs a hardware encoder; if there isn't one, record H.264.
     let mut note = String::new();
     let (enc, vs) = match VideoEncoder::create(&gpu.device, luid, &settings(p.codec)) {
         Ok(enc) => (enc, settings(p.codec)),
@@ -478,7 +478,6 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
 
     let codec = match vs.codec {
         crate::config::Codec::H264 => VideoCodec::H264,
-        crate::config::Codec::Hevc => VideoCodec::Hevc,
         crate::config::Codec::Av1 => VideoCodec::Av1,
     };
     buf.set_video_format(ow, oh, p.fps, codec);

@@ -89,16 +89,16 @@ impl Quality {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Codec {
     H264,
-    Hevc,
+    /// Configs from before HEVC was removed load as AV1.
+    #[serde(alias = "Hevc")]
     Av1,
 }
 
 impl Codec {
-    pub const ALL: [Codec; 3] = [Self::H264, Self::Hevc, Self::Av1];
+    pub const ALL: [Codec; 2] = [Self::H264, Self::Av1];
     pub fn label(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
-            Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
         }
     }
@@ -106,7 +106,6 @@ impl Codec {
     pub fn bitrate_factor(self) -> f64 {
         match self {
             Self::H264 => 1.0,
-            Self::Hevc => 0.7,
             Self::Av1 => 0.6,
         }
     }

@@ -1,5 +1,5 @@
 //! Writes a buffer snapshot to an .mp4 file. No re-encoding: the encoded video
-//! (H.264, HEVC or AV1) and AAC packets are copied straight into the
+//! (H.264 or AV1) and AAC packets are copied straight into the
 //! container, so saving is instant.
 //!
 //! This is a small, purpose-built MP4 writer: one video track, one optional
@@ -22,21 +22,6 @@ fn io<T>(r: std::io::Result<T>) -> Result<T> {
 
 // ----------------------------------------------------- codec config boxes ---
 
-/// Remove H.264/HEVC emulation-prevention bytes (00 00 03 -> 00 00).
-fn unescape(nal: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(nal.len());
-    let mut zeros = 0;
-    for &b in nal {
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
-    out
-}
-
 fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     let profile = sps.get(1).copied().unwrap_or(100);
     let mut w = W::new()
@@ -56,35 +41,6 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
         w = w.u8(0xFC | 1).u8(0xF8).u8(0xF8).u8(0);
     }
     bx(b"avcC", &w.0)
-}
-
-fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
-    // profile_tier_level follows the 2-byte NAL header and 1 byte of SPS fields.
-    let rbsp = unescape(sps.get(2..).unwrap_or(&[]));
-    let mut ptl = [0u8; 12];
-    if rbsp.len() >= 13 {
-        ptl.copy_from_slice(&rbsp[1..13]);
-    } else {
-        ptl[0] = 1; // Main profile
-        ptl[11] = 120; // level 4
-    }
-    let max_sub_layers = rbsp.first().map(|b| ((b >> 1) & 0x07) + 1).unwrap_or(1);
-    let nested = rbsp.first().map(|b| b & 1).unwrap_or(1);
-    let mut w = W::new()
-        .u8(1)
-        .bytes(&ptl) // profile space/tier/idc, compat flags, constraint flags, level
-        .u16(0xF000) // min_spatial_segmentation_idc
-        .u8(0xFC) // parallelismType
-        .u8(0xFC | 1) // chroma 4:2:0
-        .u8(0xF8) // luma 8-bit
-        .u8(0xF8) // chroma 8-bit
-        .u16(0) // avgFrameRate
-        .u8((max_sub_layers << 3) | (nested << 2) | 3) // 4-byte lengths
-        .u8(3);
-    for (kind, nal) in [(32u8, vps), (33, sps), (34, pps)] {
-        w = w.u8(0x80 | kind).u16(1).u16(nal.len() as u16).bytes(nal);
-    }
-    bx(b"hvcC", &w.0)
 }
 
 /// Bit reader for the AV1 sequence header.
@@ -224,14 +180,10 @@ fn mp4a_entry() -> Vec<u8> {
 fn sample_bytes(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
     match codec {
-        VideoCodec::H264 | VideoCodec::Hevc => {
+        VideoCodec::H264 => {
             for nal in nal_units(data) {
-                let drop = match codec {
-                    // Parameter sets live in avcC/hvcC; access unit delimiters are noise.
-                    VideoCodec::H264 => matches!(nal[0] & 0x1F, 7 | 8 | 9),
-                    _ => matches!((nal[0] >> 1) & 0x3F, 32..=35),
-                };
-                if !drop {
+                // Parameter sets live in avcC; access unit delimiters are noise.
+                if !matches!(nal[0] & 0x1F, 7 | 8 | 9) {
                     out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                     out.extend_from_slice(nal);
                 }
@@ -271,7 +223,6 @@ pub fn write_mp4(path: &Path, snap: &Snapshot) -> Result<f64> {
     }
     let (fourcc, config): (&[u8; 4], Vec<u8>) = match snap.codec {
         VideoCodec::H264 => (b"avc1", avcc(&snap.params[0], &snap.params[1])),
-        VideoCodec::Hevc => (b"hvc1", hvcc(&snap.params[0], &snap.params[1], &snap.params[2])),
         VideoCodec::Av1 => (b"av01", av1c(&snap.params[0])),
     };
 

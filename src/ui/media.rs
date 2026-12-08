@@ -46,29 +46,6 @@ pub(super) fn attrs(pairs: &[(GUID, u32)], guids: &[(GUID, GUID)]) -> Result<IMF
     }
 }
 
-/// Can Windows decode HEVC (Microsoft's HEVC Video Extensions installed)?
-/// Checked once per run.
-pub(super) fn windows_decodes_hevc() -> bool {
-    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS.get_or_init(|| unsafe {
-        mf_thread_init();
-        let inp = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
-        let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
-        let mut count = 0u32;
-        let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-        let ok = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&inp), None, &mut acts, &mut count).is_ok();
-        if !acts.is_null() {
-            for a in std::slice::from_raw_parts_mut(acts, count as usize) {
-                drop(a.take());
-            }
-            CoTaskMemFree(Some(acts as _));
-        }
-        let has = ok && count > 0;
-        crate::log::write(&format!("windows hevc decoder: {}", if has { "yes" } else { "no, using shear's own" }));
-        has
-    })
-}
-
 // ============================================================== audio ===
 
 /// One audio track decoded to 32-bit float stereo, frame by frame, using
@@ -237,60 +214,6 @@ pub(super) fn background_priority() {
     }
 }
 
-/// Use Shear's own HEVC decoder for this clip?
-pub(super) fn use_own_hevc(path: &Path) -> bool {
-    crate::hevc::is_hevc(path) && !windows_decodes_hevc()
-}
-
-pub(super) fn picture_image(p: crate::hevc::Picture) -> egui::ColorImage {
-    egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.rgba)
-}
-
-/// Single-frame decoding through Windows, or Shear's own HEVC decoder.
-enum AnyReader {
-    Mf(Reader),
-    Hevc(crate::hevc::HevcReader),
-}
-
-impl AnyReader {
-    fn open(path: &Path) -> std::result::Result<Self, String> {
-        let r = Self::open_inner(path);
-        match &r {
-            Ok(Self::Hevc(_)) => crate::log::write(&format!("preview {}: built-in HEVC decoder", path.display())),
-            Err(e) => crate::log::write(&format!("preview {}: can't decode ({e})", path.display())),
-            _ => {}
-        }
-        r
-    }
-
-    fn open_inner(path: &Path) -> std::result::Result<Self, String> {
-        if use_own_hevc(path) {
-            return crate::hevc::HevcReader::open(path).map(Self::Hevc);
-        }
-        match Reader::open(path) {
-            Ok(r) => Ok(Self::Mf(r)),
-            // Windows can't decode it after all: try ours if it's HEVC.
-            Err(e) if crate::hevc::is_hevc(path) => crate::hevc::HevcReader::open(path).map(Self::Hevc).map_err(|h| format!("{e}; {h}")),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    fn duration(&self) -> f64 {
-        match self {
-            Self::Mf(r) => r.duration,
-            Self::Hevc(h) => h.duration(),
-        }
-    }
-
-    fn grab(&mut self, seconds: f64, exact: bool, max_w: usize) -> Option<egui::ColorImage> {
-        match self {
-            Self::Mf(r) => r.grab(seconds, exact, max_w).ok(),
-            // CPU decoding: keep previews at most 1920 px wide.
-            Self::Hevc(h) => h.picture_at(seconds, exact, max_w.min(1920)).map(picture_image),
-        }
-    }
-}
-
 fn duration_100ns(reader: &IMFSourceReader) -> Option<u64> {
     unsafe {
         let v = reader.GetPresentationAttribute(MEDIASOURCE, &MF_PD_DURATION).ok()?;
@@ -326,16 +249,16 @@ impl FrameGrabber {
             .name("frames".into())
             .spawn(move || {
                 mf_thread_init();
-                let mut open: Option<(PathBuf, AnyReader)> = None;
+                let mut open: Option<(PathBuf, Reader)> = None;
                 while let Ok(mut req) = worker_rx.recv() {
                     // Only the newest request matters while the user drags.
                     while let Ok(r) = worker_rx.try_recv() {
                         req = r;
                     }
                     if open.as_ref().map(|(p, _)| p != &req.path).unwrap_or(true) {
-                        open = AnyReader::open(&req.path).ok().map(|r| (req.path.clone(), r));
+                        open = Reader::open(&req.path).ok().map(|r| (req.path.clone(), r));
                     }
-                    let image = open.as_mut().and_then(|(_, r)| r.grab(req.seconds, req.exact, 3840));
+                    let image = open.as_mut().and_then(|(_, r)| r.grab(req.seconds, req.exact, 3840).ok());
                     if worker_tx.send(Frame { id: req.id, image }).is_err() {
                         break;
                     }
@@ -522,8 +445,8 @@ impl HoverGrabber {
                     while let Ok(p) = worker_rx.try_recv() {
                         path = p;
                     }
-                    let mut reader = match AnyReader::open(&path) {
-                        Ok(r) if r.duration() > 0.0 => r,
+                    let mut reader = match Reader::open(&path) {
+                        Ok(r) if r.duration > 0.0 => r,
                         _ => {
                             let _ = worker_tx.send(HoverFrame { path, index: None, image: None });
                             ctx.request_repaint();
@@ -535,8 +458,8 @@ impl HoverGrabber {
                             pending = Some(p);
                             continue 'next;
                         }
-                        let t = reader.duration() * (i as f64 + 0.5) / HOVER_FRAMES as f64;
-                        let image = reader.grab(t, false, 320);
+                        let t = reader.duration * (i as f64 + 0.5) / HOVER_FRAMES as f64;
+                        let image = reader.grab(t, false, 320).ok();
                         if worker_tx.send(HoverFrame { path: path.clone(), index: Some(i), image }).is_err() {
                             break 'next;
                         }
@@ -601,7 +524,6 @@ fn shrink_blocking(src: &Path, limit: u64, progress: &dyn Fn(f32)) -> std::resul
         return Ok(src.to_path_buf()); // already fits
     }
     let codec_hint = || match crate::clipfile::quick_info(src) {
-        Some(q) if q.codec_name() == "HEVC" => " (HEVC clips need Microsoft's \"HEVC Video Extensions\" to be decoded)".to_string(),
         Some(q) if q.codec_name() == "AV1" => " (AV1 clips need Microsoft's free \"AV1 Video Extension\" to be decoded)".to_string(),
         _ => String::new(),
     };

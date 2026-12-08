@@ -36,22 +36,14 @@ impl Player {
         // dropped instead of piling up in memory.
         let (tx, rx) = sync_channel(2);
         // Both threads count from the same moment so picture and sound line up.
-        // Shear's own HEVC decoder gets a head start, so playback starts
-        // smoothly instead of catching up.
-        let lead = if super::media::use_own_hevc(&path) { 700 } else { 120 };
-        let t0 = Instant::now() + Duration::from_millis(lead);
+        let t0 = Instant::now() + Duration::from_millis(120);
         {
             let (stop, path, ctx) = (stop.clone(), path.clone(), ctx.clone());
             std::thread::Builder::new()
                 .name("play-video".into())
                 .spawn(move || {
                     mf_thread_init();
-                    let r = if super::media::use_own_hevc(&path) {
-                        own_hevc_loop(&path, from, until, t0, &stop, &tx, &ctx)
-                    } else {
-                        unsafe { video_loop(&path, from, until, t0, &stop, &tx, &ctx) }.map_err(|e| e.to_string())
-                    };
-                    if let Err(e) = r {
+                    if let Err(e) = unsafe { video_loop(&path, from, until, t0, &stop, &tx, &ctx) } {
                         crate::log::write(&format!("playback video: {e}"));
                     }
                     let _ = tx.send(PlayerEvent::Ended);
@@ -163,56 +155,6 @@ unsafe fn video_loop(
         }
         ctx.request_repaint();
     }
-    Ok(())
-}
-
-/// Playback with Shear's own HEVC decoder (Windows has none installed).
-/// Several GOPs decode in parallel; if decoding still falls behind, a late
-/// picture is shown at least every 100 ms, so the picture and the playhead
-/// keep moving.
-fn own_hevc_loop(
-    path: &Path,
-    from: f64,
-    until: Option<f64>,
-    t0: Instant,
-    stop: &AtomicBool,
-    tx: &SyncSender<PlayerEvent>,
-    ctx: &egui::Context,
-) -> std::result::Result<(), String> {
-    let player = crate::hevc::GopPlayer::start(path, from, 1280, super::media::background_priority)?;
-    // This thread converts and paces pictures; the window comes first.
-    super::media::background_priority();
-    let frame = 1.0 / 60.0;
-    let mut shown = 0usize;
-    let mut dropped = 0usize;
-    let mut last_shown = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        let Some(f) = player.next() else { break };
-        if f.time + frame / 2.0 < from {
-            continue;
-        }
-        if until.is_some_and(|u| f.time >= u) {
-            break;
-        }
-        let due = t0 + Duration::from_secs_f64((f.time - from).max(0.0));
-        let late = Instant::now() > due + Duration::from_secs_f64(frame * 2.0);
-        if late && last_shown.elapsed() < Duration::from_millis(100) {
-            dropped += 1;
-            continue;
-        }
-        if !late && !sleep_until(due, stop) {
-            break;
-        }
-        let t = f.time;
-        match tx.try_send(PlayerEvent::Frame(t, super::media::picture_image(f.picture()))) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
-            Err(TrySendError::Disconnected(_)) => break,
-        }
-        shown += 1;
-        last_shown = Instant::now();
-        ctx.request_repaint();
-    }
-    crate::log::write(&format!("playback (built-in HEVC decoder): {shown} frames shown, {dropped} skipped"));
     Ok(())
 }
 

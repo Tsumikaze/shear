@@ -11,7 +11,7 @@ The crate refuses to compile on non-Windows targets (`compile_error!` in `src/ma
 ```bash
 # one-time setup on Linux
 rustup target add x86_64-pc-windows-gnu
-apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64-posix
+apt-get install -y gcc-mingw-w64-x86-64
 
 cargo check --target x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu   # -> target/x86_64-pc-windows-gnu/release/shear.exe
@@ -23,11 +23,13 @@ Unit tests live in `src/recorder/buffer.rs`, `src/game_match.rs`, `src/clipmeta.
 - `cargo test --target x86_64-pc-windows-gnu --no-run` only checks that the tests compile.
 - To run them, include those files with `#[path]` in a scratch crate, with tiny stubs for `crate::win` / `crate::log` where needed.
 
-The same `#[path]` approach tests `recorder/mux.rs` and `clipfile.rs` (trim) against real H.264/HEVC/AV1 + AAC files made with ffmpeg (`libx264`, `libx265`, `libsvtav1`), checking the results with ffprobe and an `ffmpeg -f null` decode. Split raw AV1 streams by walking OBUs, never by byte-pattern search. CI (`.github/workflows/build.yml`, `windows-latest`) runs `cargo test --release` and the MSVC build on every push.
+The same `#[path]` approach tests `recorder/mux.rs` and `clipfile.rs` (trim) against real H.264/AV1 + AAC files made with ffmpeg (`libx264`, `libsvtav1`), checking the results with ffprobe and an `ffmpeg -f null` decode. Split raw AV1 streams by walking OBUs, never by byte-pattern search. CI (`.github/workflows/build.yml`, `windows-latest`) runs `cargo test --release` and the MSVC build on every push.
 
 Debug builds keep a console and echo the log to stderr. Release builds use the `windows` subsystem and only log to `%APPDATA%\shear\{recorder,ui}.log`.
 
-`build.rs` also compiles the bundled HEVC decoder (`third_party/libde265`, LGPL-3.0, C++) with the `cc` crate via `third_party/libde265/build_de265.rs` (decoder only: `en265.cc` and `encoder/` aren't compiled). `.cargo/config.toml` links the C/C++ runtimes statically (`+crt-static`) and points the GNU target at MinGW's posix-thread g++. The same `build_de265::build` works natively on Linux, so `src/hevc.rs` can be tested in a scratch crate with `#[path]` includes of `mp4w.rs`, `clipfile.rs` and `hevc.rs`.
+`.cargo/config.toml` links the C runtime statically (`+crt-static`), so the exe needs no runtime DLLs.
+
+HEVC is deliberately not supported (removed in 0.11.0 at the owner's request): Windows only decodes it with a paid extension. Recording offers H.264 and AV1; old configs with `"Hevc"` load as AV1 (`#[serde(alias)]`). Don't add HEVC back.
 
 ## Releases
 
@@ -55,7 +57,7 @@ Work happens on `claude/clipping-program-rust-cpp-fyfxy6`. `main` is the repo's 
 - `Config::capture_key()` decides whether a reload restarts the capture pipeline. Restarting clears the buffer; hotkey, folder and length changes don't need a restart.
 
 ### Capture pipeline (`src/recorder/`)
-- `video.rs` (one thread): DXGI Desktop Duplication → copy into a source texture → (optional frame blending, `blend.rs`) → D3D11 video processor (BGRA→NV12, scaling, BT.709 limited) → a pool of 8 NV12 textures → the hardware H.264 / HEVC / AV1 MFT (`encoder.rs`, codec from `Config::codec`). If no HEVC/AV1 hardware encoder opens, it records H.264 and says so in the status. Only H.264 has a software fallback.
+- `video.rs` (one thread): DXGI Desktop Duplication → copy into a source texture → (optional frame blending, `blend.rs`) → D3D11 video processor (BGRA→NV12, scaling, BT.709 limited) → a pool of 8 NV12 textures → the hardware H.264 / AV1 MFT (`encoder.rs`, codec from `Config::codec`). If no AV1 hardware encoder opens, it records H.264 and says so in the status. Only H.264 has a software fallback.
   - Textures go to the encoder zero-copy through `IMFDXGIDeviceManager`.
   - Hardware MFTs are **async**: the loop is driven by `METransformNeedInput` / `METransformHaveOutput` events, and frame pacing happens inside the NeedInput handler.
   - A sync software MFT with CPU readback is only a fallback.
@@ -74,11 +76,11 @@ Work happens on `claude/clipping-program-rust-cpp-fyfxy6`. `main` is the repo's 
   - Audio tracks: 0 = mix. With both sources on, 1 = game and 2 = mic too, each with its own AAC encoder (a `Lane`); all lanes are flushed together so their frames line up.
   - It follows default-device changes.
 - **Shared clock:** both threads get the same `start: Instant`. All timestamps are 100 ns ticks since `start` (`buffer::TICKS`).
-- `buffer.rs`: `ClipBuffer` holds encoded video (Annex-B for H.264/HEVC, low-overhead OBUs for AV1) and raw AAC packets per audio track as `Arc<[u8]>`.
-  - Trimming drops whole GOPs, and a stream must start on a keyframe. H.264/HEVC keyframes are found from NAL types; AV1 uses the encoder's `MFSampleExtension_CleanPoint` flag.
-  - Parameter sets come from the bitstream: SPS/PPS, VPS/SPS/PPS, or the AV1 sequence header OBU.
+- `buffer.rs`: `ClipBuffer` holds encoded video (Annex-B for H.264, low-overhead OBUs for AV1) and raw AAC packets per audio track as `Arc<[u8]>`.
+  - Trimming drops whole GOPs, and a stream must start on a keyframe. H.264 keyframes are found from NAL types; AV1 uses the encoder's `MFSampleExtension_CleanPoint` flag.
+  - Parameter sets come from the bitstream: SPS/PPS, or the AV1 sequence header OBU.
   - Keep length is `clip_seconds` (+2 s slack). Double-press extension doesn't need more: `LastSave` holds the last `Snapshot` (packets shared with the buffer) for 10 s, and `ClipBuffer::extend` appends what was recorded since, or returns `None` if the stream doesn't continue seamlessly.
-- `mux.rs`: snapshot → MP4 with a small built-in writer (no re-encode). It writes `avc1`/`avcC`, `hvc1`/`hvcC` and `av01`/`av1C`, plus one `mp4a`/`esds` track per audio track and a BT.709 `colr` box. With separate tracks they're named (`hdlr`) "Game + Microphone" (enabled), "Game" and "Microphone" (disabled), all in alternate group 1, so players play only the mix. NAL streams become length-prefixed with parameter sets removed. AV1 drops temporal delimiters and forces OBU size fields. There's one sample per chunk, a 64-bit `mdat`, and `moov` at the end. Audio timing is by AAC frame index from the first video timestamp. The `hvcC`/`av1C` bytes were verified identical to ffmpeg's. Box building and sample tables live in the shared `src/mp4w.rs`.
+- `mux.rs`: snapshot → MP4 with a small built-in writer (no re-encode). It writes `avc1`/`avcC` and `av01`/`av1C`, plus one `mp4a`/`esds` track per audio track and a BT.709 `colr` box. With separate tracks they're named (`hdlr`) "Game + Microphone" (enabled), "Game" and "Microphone" (disabled), all in alternate group 1, so players play only the mix. H.264 NALs become length-prefixed with parameter sets removed. AV1 drops temporal delimiters and forces OBU size fields. There's one sample per chunk, a 64-bit `mdat`, and `moov` at the end. Audio timing is by AAC frame index from the first video timestamp. The `av1C` bytes were verified identical to ffmpeg's. Box building and sample tables live in the shared `src/mp4w.rs`.
 - `mod.rs`: tray, hotkey, saving and the pipeline lifecycle.
   - Recorder state lives in a `thread_local` `RefCell` reached through `with_state` (`try_borrow_mut`, so re-entrant window messages are safe).
   - Never hold the borrow across modal loops such as `TrackPopupMenu`.
@@ -111,9 +113,9 @@ The project was called ezclip until 0.6.0. These legacy names are still delibera
 - `clips.rs`: scans the clips folder and one level of game subfolders. Thumbnails come from the Windows shell (`IShellItemImageFactory`) on a worker thread, and durations and codecs from `clipfile::quick_info`.
 - `media.rs`: Media Foundation in the window process. `FrameGrabber` is a worker that decodes single frames (source reader → RGB32) for the trim preview and keeps only the newest request. `HoverGrabber` decodes 8 small keyframe-only frames of the hovered clip for thumbnail scrubbing; hovering another clip abandons the current one. `shrink` is "Shrink for Discord": source reader (advanced video processing: scale + NV12) → sink writer (hardware H.264 + AAC). It picks resolution and fps from the bitrate budget and retries with a lower bitrate if the file comes out too big.
 - `player.rs`: playback in the trim editor. A video thread (source reader with advanced video processing → RGB32 at ≤960×540, frames shown when due, late frames dropped) and an audio thread (`media::TrackAudio` on the enabled track → float → WASAPI render with AUTOCONVERTPCM) share one start `Instant`. Dropping the `Player` stops both.
-- `editor.rs`: the editor (`Page::Editor`), opened by clicking a clip (`ClipAction::Edit(path, autoplay)`; `External` opens Windows' player). Frames are decoded at native size (≤4K) and uploaded with mipmaps; the player's frame channel is bounded (2). Works for any codec; when Windows can't decode a preview (HEVC/AV1 without Microsoft's extensions), it says so over the picture. Space or the Play button plays from the playhead, *Play selection* plays start→end, and touching the timeline pauses. Trim and shrink jobs run on threads and report back over channels drained in `App::pump_jobs`.
+- `editor.rs`: the editor (`Page::Editor`), opened by clicking a clip (`ClipAction::Edit(path, autoplay)`; `External` opens Windows' player). Frames are decoded at native size (≤4K) and uploaded with mipmaps; the player's frame channel is bounded (2). Works for any codec; when Windows can't decode a preview (e.g. AV1 without Microsoft's free extension), it says so over the picture. Space or the Play button plays from the playhead, *Play selection* plays start→end, and touching the timeline pauses. Trim and shrink jobs run on threads and report back over channels drained in `App::pump_jobs`.
 - `waveform.rs`: decodes every audio track on a worker (`media::TrackAudio`, exact track) into (peak, RMS) at 100 values per second, and paints one mesh per lane under the timeline. For Shear's separate-track clips the mix lane is skipped.
-- HEVC without Microsoft's extension: `media::use_own_hevc()` (clip is HEVC and `MFTEnumEx` finds no HEVC decoder, checked once) switches `FrameGrabber`/`HoverGrabber` (`AnyReader`), playback (`player::own_hevc_loop`) and clip thumbnails to `hevc::HevcReader`. It reads samples and `hvcC` via `clipfile::video_track_data`, decodes with libde265 (worker threads), and converts YUV→RGBA on several threads with bilinear chroma. Exact seeks continue forward within a GOP instead of restarting at the keyframe. Playback uses `hevc::GopPlayer`: up to cores/4 (max 4) worker threads at below-normal priority (each its own `HevcReader` with 1 libde265 thread) decode GOPs in parallel into `SmallFrame`s (8-bit 4:2:0, ≤1280 wide, ~1.5 GB cap on waiting pictures; previews ≤1920); an ordering thread streams the current GOP's pictures as they're decoded and later GOPs in turn. Playback gets a 700 ms head start, and `own_hevc_loop` shows a late picture at least every 100 ms. When this decoder is in use, the editor explains that smooth HEVC needs Microsoft's paid extension and suggests recording AV1 (links the free AV1 extension). Editor audio plays the enabled track via `media::TrackAudio`.
+- Editor audio plays the enabled track via `media::TrackAudio`.
 - `micmeter.rs`: the live mic level in Settings. It's a separate WASAPI capture of the selected device that runs only while Settings is open with the mic on, and is dropped otherwise.
 - `mod.rs` also holds the update state machine (`Upd`/`UpdMsg`): an automatic check when the window opens if `check_updates` is on, a green sidebar button when an update is available, and the Updates row in General.
 - `theme.rs` / `widgets.rs`: the black theme loads Segoe UI from `C:\Windows\Fonts` when available. It provides custom chips, a toggle, cards and `setting_row`.

@@ -1796,7 +1796,6 @@ dependencies = [
 name = "shear"
 version = "0.10.0"
 dependencies = [
- "cc",
  "chrono",
  "eframe",
  "serde",

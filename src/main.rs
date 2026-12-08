@@ -15,7 +15,6 @@ mod clipmeta;
 mod config;
 mod display;
 mod game_match;
-mod hevc;
 mod icon;
 mod log;
 mod migrate;

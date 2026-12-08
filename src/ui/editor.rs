@@ -47,13 +47,11 @@ pub struct Editor {
     pub busy: bool,
     /// Running playback, if any.
     player: Option<Player>,
-    /// "H.264", "HEVC", "AV1"... (for the no-preview hint)
+    /// "H.264", "AV1"... (for the no-preview hint)
     codec: &'static str,
     opened: std::time::Instant,
     /// One waveform line per audio track (game, microphone), decoded in the background.
     waves: Waveforms,
-    /// HEVC played by Shear's own (CPU) decoder: suggest Microsoft's free one.
-    own_hevc: bool,
 }
 
 impl Editor {
@@ -78,7 +76,6 @@ impl Editor {
             codec: "",
             opened: std::time::Instant::now(),
             waves: Waveforms::load(path.clone(), ctx.clone()),
-            own_hevc: super::media::use_own_hevc(&path),
         };
         e.codec = clipfile::quick_info(&e.path).map(|q| q.codec_name()).unwrap_or("");
         e.request(grabber, 0.0, false);
@@ -195,7 +192,6 @@ impl Editor {
         if self.frame.is_none() && self.opened.elapsed().as_secs_f32() > 2.5 {
             // Nothing decoded: say why instead of showing a black box.
             let msg = match self.codec {
-                "HEVC" => "No preview: Windows needs Microsoft's \"HEVC Video Extensions\" to show HEVC clips.\nTrimming still works.",
                 "AV1" => "No preview: Windows needs Microsoft's free \"AV1 Video Extension\" to show AV1 clips.\nTrimming still works.",
                 _ => "No preview available for this clip. Trimming still works.",
             };
@@ -346,21 +342,6 @@ impl Editor {
                 }
             });
         });
-        if self.own_hevc {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(
-                        "HEVC is decoded by Shear on the CPU, so playback can stutter. Windows decodes HEVC on the GPU only with Microsoft's paid HEVC extension. \
-                         Tip: record in AV1 instead (Settings > Video > Codec): smaller files, and it plays smoothly with Microsoft's free AV1 extension.",
-                    )
-                    .size(12.0)
-                    .color(TEXT_FAINT),
-                );
-                if ui.link(RichText::new("Get the free AV1 extension").size(12.0)).clicked() {
-                    crate::win::open_url("ms-windows-store://pdp/?ProductId=9MVZQVXJBQ9V");
-                }
-            });
-        }
         ui.label(
             RichText::new("Drag the white handles. The start snaps to keyframes, so trimming is instant and lossless. Space plays / pauses, I / O set start / end at the playhead.")
                 .size(12.0)

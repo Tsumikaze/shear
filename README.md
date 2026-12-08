@@ -40,7 +40,6 @@ in **Settings → General**. If you move the exe later, toggle it off and on aga
 | Send to Discord | **Copy**, then Ctrl+V. If it's too big: **···** → *Shrink for Discord*. The small copy is made and copied for you |
 | Keep a clip forever | Click its ☆. Favourites are never auto-deleted |
 | Find a clip | Search box, game filter, sort menu and *Favourites* filter above the list |
-| Old HEVC clips | **···** → *Convert to AV1* (or Settings → Video → *Convert all to AV1*): smooth playback everywhere with Microsoft's free AV1 extension; the original goes to the Recycle Bin |
 | Peek into a clip | Move the mouse across its thumbnail to scrub through it |
 | Change hotkey / length / quality | **Settings**. Changes apply instantly |
 | Quit | Right-click the tray icon → *Quit* |
@@ -61,7 +60,7 @@ notifications on. Hover the tray icon to see the recorder's state.
 - **Resolution**: Native, 1440p, 1080p, 720p (downscaling happens on the GPU)
 - **Frame rate**: 30, 60, 120, 144, 240, or any custom rate from 15 to 240
 - **Frame blending** (on by default): on a monitor faster than the clip (e.g. 240 Hz into 60 fps), every refresh is blended into the clip's frames for smooth motion blur. Next to its switch, a dropdown sets how often the screen is sampled: every refresh, or a fixed rate (e.g. *From 240 fps* = four samples per 60 fps frame, or any custom rate)
-- **Codec**: H.264 (plays everywhere), HEVC or AV1 (about 35 % smaller; needs a GPU that encodes them, else H.264 is used)
+- **Codec**: H.264 (plays everywhere) or AV1 (about 40 % smaller; needs a GPU that encodes it, else H.264 is used). No HEVC
 - **Quality**: Low / Medium / High / Ultra. The page shows the bitrate and how much RAM the buffer uses.
 - **Audio**: system audio (from every speaker and headset, or only the default one) and/or microphone. With both on, clips get the mix plus separate *Game* and *Microphone* tracks. Pick which mic, set its volume, mono or stereo, and *Auto level* for a steady voice; the live level meter shows it works
 - **Sharing**: your Discord upload limit (10 / 50 / 500 MB presets, or any custom size). *Copy* and *Shrink for Discord* fit clips to it
@@ -75,7 +74,7 @@ notifications on. Hover the tray icon to see the recorder's state.
 ```
 Desktop Duplication (GPU) ─► optional frame blending (GPU)
         ─► D3D11 video processor: BGRA→NV12 + scale (GPU)
-        ─► hardware H.264 / HEVC / AV1 encoder via Media Foundation (GPU, e.g. AMD VCN)
+        ─► hardware H.264 / AV1 encoder via Media Foundation (GPU, e.g. AMD VCN)
         ─► compressed packets in a RAM ring buffer (last N seconds)
 WASAPI loopback + mic ─► 48 kHz mixer (timestamp-aligned) ─► AAC (mix, game, mic) ─► same ring buffer
 
@@ -122,7 +121,7 @@ Cross-compiling from Linux also works:
 
 ```
 rustup target add x86_64-pc-windows-gnu
-sudo apt install gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64-posix
+sudo apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
@@ -135,15 +134,10 @@ src/recorder/          tray, hotkey, capture pipeline
   audio.rs             WASAPI capture + mixer
   encoder.rs           Media Foundation H.264 (hardware) + AAC encoders
   buffer.rs            in-memory replay buffer
-  mux.rs               MP4 writer (H.264 / HEVC / AV1 + AAC)
+  mux.rs               MP4 writer (H.264 / AV1 + AAC)
 src/ui/                the window (egui): clips library + settings
-src/hevc.rs            built-in HEVC decoding for the editor (libde265)
-third_party/libde265/  the HEVC decoder's source (LGPL-3.0)
 ```
 
 ## License
 
-Shear is MIT licensed (see `LICENSE`). It includes
-[libde265](https://github.com/strukturag/libde265) (LGPL-3.0, `third_party/libde265/COPYING`),
-compiled from the source in this repository, so you can rebuild `shear.exe` with a
-modified version of it.
+Shear is MIT licensed (see `LICENSE`).

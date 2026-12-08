@@ -140,14 +140,12 @@ impl VideoSettings {
     fn subtype(&self) -> GUID {
         match self.codec {
             crate::config::Codec::H264 => MFVideoFormat_H264,
-            crate::config::Codec::Hevc => MFVideoFormat_HEVC,
             crate::config::Codec::Av1 => MFVideoFormat_AV1,
         }
     }
     fn profile(&self) -> u32 {
         match self.codec {
             crate::config::Codec::H264 => eAVEncH264VProfile_High.0 as u32,
-            crate::config::Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
             crate::config::Codec::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
         }
     }
@@ -155,7 +153,7 @@ impl VideoSettings {
 
 impl VideoEncoder {
     /// Opens a hardware encoder for `s.codec`. Only H.264 falls back to the
-    /// software encoder; for HEVC/AV1 the caller falls back to H.264.
+    /// software encoder; for AV1 the caller falls back to H.264.
     pub fn create(device: &ID3D11Device, adapter_luid: LUID, s: &VideoSettings) -> std::result::Result<Self, String> {
         let mut acts = enum_mfts(
             MFT_CATEGORY_VIDEO_ENCODER,
@@ -307,7 +305,7 @@ impl VideoEncoder {
     }
 
     /// Returns (pts in 100 ns, bitstream bytes, encoder says keyframe) or None.
-    /// H.264/HEVC come as Annex-B, AV1 as a low-overhead OBU stream.
+    /// H.264 comes as Annex-B, AV1 as a low-overhead OBU stream.
     pub fn output(&self) -> Result<Option<(i64, Vec<u8>, bool)>> {
         match process_output(&self.mft, self.scratch.as_ref())? {
             Some(s) => unsafe {
