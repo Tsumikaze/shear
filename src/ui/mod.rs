@@ -506,6 +506,16 @@ impl App {
             }
             None => {
                 ui.painter().rect_filled(trect, 6.0, Color32::from_rgb(22, 22, 22));
+                // Shear doesn't decode HEVC (and Windows only with a paid extension).
+                if c.codec == Some("HEVC") {
+                    ui.painter().text(
+                        trect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "HEVC · no preview",
+                        egui::FontId::proportional(11.5),
+                        TEXT_FAINT,
+                    );
+                }
             }
         }
         if let Some(d) = c.duration {

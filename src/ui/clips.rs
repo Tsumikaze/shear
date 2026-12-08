@@ -21,6 +21,8 @@ pub struct Clip {
     pub modified: SystemTime,
     pub size: u64,
     pub duration: Option<f64>,
+    /// "H.264", "AV1", "HEVC", ... (None until loaded).
+    pub codec: Option<&'static str>,
     pub thumb: Option<egui::TextureHandle>,
     requested: bool,
 }
@@ -29,6 +31,7 @@ pub struct Loaded {
     path: PathBuf,
     image: Option<egui::ColorImage>,
     duration: Option<f64>,
+    codec: Option<&'static str>,
 }
 
 pub struct Library {
@@ -52,7 +55,8 @@ impl Library {
                     let image = shell_thumbnail(&path);
                     let info = crate::clipfile::quick_info(&path);
                     let duration = info.as_ref().map(|q| q.duration).filter(|d| *d > 0.0);
-                    if worker_tx.send(Loaded { path, image, duration }).is_err() {
+                    let codec = info.as_ref().map(|q| q.codec_name());
+                    if worker_tx.send(Loaded { path, image, duration, codec }).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -98,6 +102,7 @@ impl Library {
                         modified,
                         size,
                         duration: None,
+                        codec: None,
                         thumb: None,
                         requested: false,
                     }),
@@ -120,6 +125,7 @@ impl Library {
         while let Ok(l) = self.rx.try_recv() {
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == l.path) {
                 c.duration = l.duration;
+                c.codec = l.codec;
                 c.thumb = l.image.map(|img| ctx.load_texture(c.path.to_string_lossy(), img, egui::TextureOptions::LINEAR));
             }
         }
