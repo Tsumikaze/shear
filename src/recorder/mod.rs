@@ -2,11 +2,11 @@
 //! global hotkey, and runs the capture pipeline (video + audio threads).
 mod audio;
 mod blend;
-mod buffer;
-mod encoder;
+pub(crate) mod buffer;
+pub(crate) mod encoder;
 mod game;
 mod micproc;
-mod mux;
+pub(crate) mod mux;
 mod video;
 
 use crate::config::{Config, Status};

@@ -618,7 +618,7 @@ fn run(p: &VideoParams, start: Instant, stop: &AtomicBool, buf: &ClipBuffer, sta
                         buf.push_video(pts, data, key);
                     }
                 }
-                EncoderEvent::Other => {}
+                EncoderEvent::Other | EncoderEvent::DrainComplete => {}
             }
         } else {
             match make_input(&mut pacer, &mut conv)? {

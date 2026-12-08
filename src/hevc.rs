@@ -102,6 +102,20 @@ impl HevcReader {
         Ok(r)
     }
 
+    /// Coded size from the MP4 (tkhd).
+    pub fn size(&self) -> (u32, u32) {
+        (self.track.width, self.track.height)
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.track.samples.len()
+    }
+
+    /// Total video bytes (for picking a bitrate when re-encoding).
+    pub fn video_bytes(&self) -> u64 {
+        self.track.samples.iter().map(|s| s.size as u64).sum()
+    }
+
     pub fn duration(&self) -> f64 {
         let s = &self.track.samples;
         let last = s.iter().map(|x| x.time).fold(0.0, f64::max);
@@ -347,6 +361,31 @@ impl SmallFrame {
         SmallFrame { time, w, h, y, u, v, full: src.full, matrix: src.matrix }
     }
 
+    pub fn width(&self) -> usize {
+        self.w
+    }
+
+    pub fn height(&self) -> usize {
+        self.h
+    }
+
+    /// Write as NV12 (Y plane, then interleaved U/V) with `pitch` bytes per row.
+    pub fn write_nv12(&self, out: &mut [u8], pitch: usize) {
+        let (w, h) = (self.w, self.h);
+        for y in 0..h {
+            out[y * pitch..y * pitch + w].copy_from_slice(&self.y[y * w..(y + 1) * w]);
+        }
+        let uv = &mut out[h * pitch..];
+        let cw = w / 2;
+        for y in 0..h / 2 {
+            let row = &mut uv[y * pitch..y * pitch + w];
+            for x in 0..cw {
+                row[2 * x] = self.u[y * cw + x];
+                row[2 * x + 1] = self.v[y * cw + x];
+            }
+        }
+    }
+
     pub fn picture(&self) -> Picture {
         let view = Yuv {
             w: self.w,
@@ -467,22 +506,21 @@ impl GopPlayer {
         let first = probe.track.keyframe_before(from);
         let start_gop = gops.iter().position(|g| g.0 == first).unwrap_or(0);
         let longest = gops.iter().map(|g| g.1 - g.0).max().unwrap_or(1);
+        let (cw, ch) = probe.size();
         drop(probe);
 
-        // Long GOPs (high frame rates) are kept smaller while they wait.
-        let max_w = if longest > 90 { max_w.min(1280) } else { max_w };
-        // Workers: most of the CPU, bounded by memory (≈1.5 GB of waiting
-        // pictures at most).
+        // Workers: bounded by memory (≈1.5 GB of waiting pictures at most).
         let frame_bytes = {
-            let w = max_w.max(16) as f64;
-            w * w * 9.0 / 16.0 * 1.5
+            let w = (max_w.min(cw.max(16) as usize)) as f64;
+            w * w * (ch.max(9) as f64 / cw.max(16) as f64) * 1.5
         };
         let by_memory = (1.5e9 / (frame_bytes * longest as f64)).floor() as usize;
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         // A quarter of the CPU: plenty to beat real time once a few GOPs are
         // ahead, and the window (and the game, if one runs) keep the rest.
         let workers = (cores / 4).clamp(1, 4).min(by_memory.max(1)).min(gops.len().max(1));
-        crate::log::write(&format!("hevc playback: {workers} decoders, GOPs of up to {longest} frames, {max_w} px"));
+        let size = if max_w >= cw as usize { "full size".to_string() } else { format!("{max_w} px") };
+        crate::log::write(&format!("hevc decode: {workers} decoders, GOPs of up to {longest} frames, {size}"));
 
         let stop = Arc::new(AtomicBool::new(false));
         // Index of the GOP being played; workers stay at most `workers` ahead.
