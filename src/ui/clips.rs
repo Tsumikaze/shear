@@ -44,6 +44,7 @@ impl Library {
         std::thread::Builder::new()
             .name("thumbnails".into())
             .spawn(move || {
+                super::media::background_priority();
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 }

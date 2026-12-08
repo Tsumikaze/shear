@@ -75,8 +75,9 @@ pub fn is_hevc(path: &Path) -> bool {
 
 impl HevcReader {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-        Self::open_with_threads(path, threads)
+        // libde265's own threads only help streams with WPP/tiles; a couple
+        // is plenty and leaves the CPU to the window.
+        Self::open_with_threads(path, 2)
     }
 
     /// `threads`: libde265's own worker threads (they only help with
@@ -387,7 +388,7 @@ unsafe fn convert(src: &Yuv, time: f64, max_w: usize) -> Picture {
     // converted on several threads.
     let (hx, hy) = ((w / cw).max(1), (h / ch).max(1)); // 2 for 4:2:0
     let mut rgba = vec![255u8; out_w * out_h * 4];
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 4);
     let band = out_h.div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         for (bi, chunk) in rgba.chunks_mut(band * out_w * 4).enumerate() {
@@ -455,7 +456,9 @@ type GopMsg = (usize, Option<SmallFrame>);
 
 impl GopPlayer {
     /// Start at the GOP holding `from`; pictures at most `max_w` wide.
-    pub fn start(path: &Path, from: f64, max_w: usize) -> Result<Self, String> {
+    /// `on_thread` runs first on every background thread (the window lowers
+    /// their priority there, so decoding never makes it stutter).
+    pub fn start(path: &Path, from: f64, max_w: usize, on_thread: fn()) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{mpsc, Arc, Condvar, Mutex};
 
@@ -476,7 +479,9 @@ impl GopPlayer {
         };
         let by_memory = (1.5e9 / (frame_bytes * longest as f64)).floor() as usize;
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let workers = (cores / 2).clamp(1, 8).min(by_memory.max(1)).min(gops.len().max(1));
+        // A quarter of the CPU: plenty to beat real time once a few GOPs are
+        // ahead, and the window (and the game, if one runs) keep the rest.
+        let workers = (cores / 4).clamp(1, 4).min(by_memory.max(1)).min(gops.len().max(1));
         crate::log::write(&format!("hevc playback: {workers} decoders, GOPs of up to {longest} frames, {max_w} px"));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -491,7 +496,8 @@ impl GopPlayer {
             std::thread::Builder::new()
                 .name("hevc-gop".into())
                 .spawn(move || {
-                    let Ok(mut r) = HevcReader::open_with_threads(&path, 2) else { return };
+                    on_thread();
+                    let Ok(mut r) = HevcReader::open_with_threads(&path, 1) else { return };
                     loop {
                         let g = next.fetch_add(1, Ordering::SeqCst);
                         if g >= gops.len() {
@@ -533,6 +539,7 @@ impl GopPlayer {
             std::thread::Builder::new()
                 .name("hevc-order".into())
                 .spawn(move || {
+                    on_thread();
                     use std::collections::{BTreeMap, VecDeque};
                     // Per GOP: waiting pictures, and whether it's complete.
                     let mut waiting: BTreeMap<usize, (VecDeque<SmallFrame>, bool)> = BTreeMap::new();

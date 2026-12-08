@@ -228,6 +228,15 @@ impl TrackAudio {
     }
 }
 
+/// Run the calling thread below normal priority: background decoding must
+/// never make the window (or a game) stutter.
+pub(super) fn background_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 /// Use Shear's own HEVC decoder for this clip?
 pub(super) fn use_own_hevc(path: &Path) -> bool {
     crate::hevc::is_hevc(path) && !windows_decodes_hevc()
@@ -498,6 +507,7 @@ impl HoverGrabber {
         std::thread::Builder::new()
             .name("hover".into())
             .spawn(move || {
+                background_priority();
                 mf_thread_init();
                 let mut pending: Option<PathBuf> = None;
                 'next: loop {
