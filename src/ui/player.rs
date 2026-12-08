@@ -36,7 +36,10 @@ impl Player {
         // dropped instead of piling up in memory.
         let (tx, rx) = sync_channel(2);
         // Both threads count from the same moment so picture and sound line up.
-        let t0 = Instant::now() + Duration::from_millis(120);
+        // Shear's own HEVC decoder gets a head start, so playback starts
+        // smoothly instead of catching up.
+        let lead = if super::media::use_own_hevc(&path) { 700 } else { 120 };
+        let t0 = Instant::now() + Duration::from_millis(lead);
         {
             let (stop, path, ctx) = (stop.clone(), path.clone(), ctx.clone());
             std::thread::Builder::new()

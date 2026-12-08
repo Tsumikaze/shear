@@ -75,6 +75,13 @@ pub fn is_hevc(path: &Path) -> bool {
 
 impl HevcReader {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        Self::open_with_threads(path, threads)
+    }
+
+    /// `threads`: libde265's own worker threads (they only help with
+    /// WPP/tiles; GOP-parallel playback uses few per decoder).
+    pub fn open_with_threads(path: &Path, threads: usize) -> Result<Self, String> {
         let track = clipfile::video_track_data(path)?;
         if !matches!(&track.fourcc, b"hvc1" | b"hev1") {
             return Err("not an HEVC clip".into());
@@ -88,8 +95,7 @@ impl HevcReader {
         if ctx.is_null() {
             return Err("can't start the HEVC decoder".into());
         }
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) as i32;
-        unsafe { de265_start_worker_threads(ctx, threads) };
+        unsafe { de265_start_worker_threads(ctx, threads.max(1) as i32) };
         let mut r = Self { file, track, len_size, params, ctx, next: 0, limit: usize::MAX, flushed: false, buf: Vec::new(), last: None };
         r.push_params();
         Ok(r)
@@ -312,10 +318,18 @@ impl SmallFrame {
         let h = (((src.h * w) / src.w.max(1)).max(2)) & !1;
         let (cw, ch) = (w / 2, h / 2);
         let mut y = vec![0u8; w * h];
+        let xs: Vec<usize> = (0..w).map(|ox| ox * src.w / w).collect();
         for oy in 0..h {
             let sy = oy * src.h / h;
-            for ox in 0..w {
-                y[oy * w + ox] = src.px(0, ox * src.w / w, sy) as u8;
+            let row = &mut y[oy * w..(oy + 1) * w];
+            if src.bits <= 8 && w == src.w {
+                // Same size: copy the row.
+                let (p, stride) = src.planes[0];
+                row.copy_from_slice(unsafe { std::slice::from_raw_parts(p.add(sy * stride), w) });
+            } else {
+                for (ox, d) in row.iter_mut().enumerate() {
+                    *d = src.px(0, xs[ox], sy) as u8;
+                }
             }
         }
         let (mut u, mut v) = (vec![128u8; cw * ch], vec![128u8; cw * ch]);
@@ -425,9 +439,10 @@ unsafe fn convert(src: &Yuv, time: f64, max_w: usize) -> Picture {
 // ------------------------------------------------------------ playback ---
 
 /// Plays a clip faster than one decoder can: each GOP (keyframe to keyframe)
-/// decodes on its own, so several are decoded at once on separate threads,
-/// then handed out in order. Pictures are kept small (`SmallFrame`) while
-/// they wait. Dropping it stops the workers.
+/// decodes on its own, so several are decoded at once on separate threads.
+/// Pictures of the GOP being played are handed out as soon as they're
+/// decoded; later GOPs wait (kept small, as `SmallFrame`s) until it's their
+/// turn. Dropping it stops the workers.
 pub struct GopPlayer {
     rx: std::sync::mpsc::Receiver<SmallFrame>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -435,34 +450,40 @@ pub struct GopPlayer {
     shared: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
 }
 
+/// Worker → orderer: a picture of GOP `.0`, or `None` when that GOP is done.
+type GopMsg = (usize, Option<SmallFrame>);
+
 impl GopPlayer {
     /// Start at the GOP holding `from`; pictures at most `max_w` wide.
     pub fn start(path: &Path, from: f64, max_w: usize) -> Result<Self, String> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{mpsc, Arc, Condvar, Mutex};
 
-        let probe = HevcReader::open(path)?;
+        let probe = HevcReader::open_with_threads(path, 1)?;
         let gops = probe.gops();
         let first = probe.track.keyframe_before(from);
         let start_gop = gops.iter().position(|g| g.0 == first).unwrap_or(0);
         let longest = gops.iter().map(|g| g.1 - g.0).max().unwrap_or(1);
         drop(probe);
 
-        // Workers: enough to beat real time, bounded by memory (≈600 MB of
-        // waiting pictures at most).
+        // Long GOPs (high frame rates) are kept smaller while they wait.
+        let max_w = if longest > 90 { max_w.min(1280) } else { max_w };
+        // Workers: most of the CPU, bounded by memory (≈1.5 GB of waiting
+        // pictures at most).
         let frame_bytes = {
             let w = max_w.max(16) as f64;
             w * w * 9.0 / 16.0 * 1.5
         };
-        let by_memory = (600e6 / (frame_bytes * longest as f64)).floor() as usize;
+        let by_memory = (1.5e9 / (frame_bytes * longest as f64)).floor() as usize;
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let workers = (cores / 3).clamp(1, 4).min(by_memory.max(1)).min(gops.len().max(1));
+        let workers = (cores / 2).clamp(1, 8).min(by_memory.max(1)).min(gops.len().max(1));
+        crate::log::write(&format!("hevc playback: {workers} decoders, GOPs of up to {longest} frames, {max_w} px"));
 
         let stop = Arc::new(AtomicBool::new(false));
         // Index of the GOP being played; workers stay at most `workers` ahead.
         let shared = Arc::new((Mutex::new(start_gop), Condvar::new()));
         let next = Arc::new(AtomicUsize::new(start_gop));
-        let (done_tx, done_rx) = mpsc::channel::<(usize, Vec<SmallFrame>)>();
+        let (done_tx, done_rx) = mpsc::channel::<GopMsg>();
         let gops = Arc::new(gops);
 
         for _ in 0..workers {
@@ -470,7 +491,7 @@ impl GopPlayer {
             std::thread::Builder::new()
                 .name("hevc-gop".into())
                 .spawn(move || {
-                    let Ok(mut r) = HevcReader::open(&path) else { return };
+                    let Ok(mut r) = HevcReader::open_with_threads(&path, 2) else { return };
                     loop {
                         let g = next.fetch_add(1, Ordering::SeqCst);
                         if g >= gops.len() {
@@ -489,14 +510,13 @@ impl GopPlayer {
                         }
                         let (a, b) = gops[g];
                         r.seek_range(a, b);
-                        let mut frames = Vec::with_capacity(b - a);
                         while let Some((img, time)) = r.next_image() {
-                            frames.push(SmallFrame::from_yuv(&unsafe { Yuv::of(img) }, time, max_w));
-                            if stop.load(Ordering::Relaxed) {
+                            let f = SmallFrame::from_yuv(&unsafe { Yuv::of(img) }, time, max_w);
+                            if stop.load(Ordering::Relaxed) || done_tx.send((g, Some(f))).is_err() {
                                 return;
                             }
                         }
-                        if done_tx.send((g, frames)).is_err() {
+                        if done_tx.send((g, None)).is_err() {
                             return;
                         }
                     }
@@ -505,35 +525,45 @@ impl GopPlayer {
         }
         drop(done_tx);
 
-        // Put GOPs back in order and hand out their pictures one by one.
-        let (tx, rx) = mpsc::sync_channel::<SmallFrame>(4);
+        // Hand out pictures in order: the current GOP's as they arrive,
+        // later GOPs' once it's their turn.
+        let (tx, rx) = mpsc::sync_channel::<SmallFrame>(3);
         {
             let (stop, shared, n) = (stop.clone(), shared.clone(), gops.len());
             std::thread::Builder::new()
                 .name("hevc-order".into())
                 .spawn(move || {
-                    let mut waiting = std::collections::BTreeMap::new();
+                    use std::collections::{BTreeMap, VecDeque};
+                    // Per GOP: waiting pictures, and whether it's complete.
+                    let mut waiting: BTreeMap<usize, (VecDeque<SmallFrame>, bool)> = BTreeMap::new();
                     let mut expect = start_gop;
                     while expect < n && !stop.load(Ordering::Relaxed) {
-                        while !waiting.contains_key(&expect) {
-                            match done_rx.recv() {
-                                Ok((g, f)) => {
-                                    waiting.insert(g, f);
+                        // Pass on what's ready of the current GOP.
+                        if let Some((q, done)) = waiting.get_mut(&expect) {
+                            while let Some(f) = q.pop_front() {
+                                if tx.send(f).is_err() {
+                                    return;
                                 }
-                                Err(_) => return,
+                            }
+                            if *done {
+                                waiting.remove(&expect);
+                                expect += 1;
+                                let (lock, cv) = &*shared;
+                                *lock.lock().unwrap() = expect;
+                                cv.notify_all();
+                                continue;
                             }
                         }
-                        {
-                            let (lock, cv) = &*shared;
-                            *lock.lock().unwrap() = expect;
-                            cv.notify_all();
-                        }
-                        for f in waiting.remove(&expect).unwrap() {
-                            if tx.send(f).is_err() {
-                                return;
+                        match done_rx.recv() {
+                            Ok((g, f)) => {
+                                let e = waiting.entry(g).or_insert_with(|| (VecDeque::new(), false));
+                                match f {
+                                    Some(f) => e.0.push_back(f),
+                                    None => e.1 = true,
+                                }
                             }
+                            Err(_) => return,
                         }
-                        expect += 1;
                     }
                 })
                 .map_err(|e| e.to_string())?;

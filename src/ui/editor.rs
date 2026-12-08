@@ -52,6 +52,8 @@ pub struct Editor {
     opened: std::time::Instant,
     /// One waveform line per audio track (game, microphone), decoded in the background.
     waves: Waveforms,
+    /// HEVC played by Shear's own (CPU) decoder: suggest Microsoft's free one.
+    own_hevc: bool,
 }
 
 impl Editor {
@@ -76,6 +78,7 @@ impl Editor {
             codec: "",
             opened: std::time::Instant::now(),
             waves: Waveforms::load(path.clone(), ctx.clone()),
+            own_hevc: super::media::use_own_hevc(&path),
         };
         e.codec = clipfile::quick_info(&e.path).map(|q| q.codec_name()).unwrap_or("");
         e.request(grabber, 0.0, false);
@@ -343,6 +346,18 @@ impl Editor {
                 }
             });
         });
+        if self.own_hevc {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("HEVC is played by Shear's own decoder on the CPU. For perfectly smooth playback, add Microsoft's free HEVC support (uses your GPU):")
+                        .size(12.0)
+                        .color(TEXT_FAINT),
+                );
+                if ui.link(RichText::new("Get it from the Microsoft Store").size(12.0)).clicked() {
+                    crate::win::open_url("ms-windows-store://pdp/?ProductId=9N4WGH0Z6VHQ");
+                }
+            });
+        }
         ui.label(
             RichText::new("Drag the white handles. The start snaps to keyframes, so trimming is instant and lossless. Space plays / pauses, I / O set start / end at the playhead.")
                 .size(12.0)
