@@ -455,9 +455,12 @@ impl Lane {
 
 /// Keep one loopback per non-default playback device (devices come and go,
 /// and the default can change).
-unsafe fn sync_extra_outputs(sources: &mut Vec<Source>) {
+unsafe fn sync_extra_outputs(sources: &mut Vec<Source>, mic: Option<&MicParams>) {
     let default = default_device_id(Kind::Loopback).ok();
-    let want: Vec<String> = crate::audiodev::speaker_ids().into_iter().filter(|id| Some(id) != default.as_ref()).collect();
+    let want: Vec<String> = crate::audiodev::speaker_ids(mic.is_some(), mic.and_then(|m| m.device.as_deref()))
+        .into_iter()
+        .filter(|id| Some(id) != default.as_ref())
+        .collect();
     sources.retain(|s| !s.extra || s.wanted.as_ref().is_some_and(|id| want.contains(id)));
     for id in want {
         if !sources.iter().any(|s| s.extra && s.wanted.as_ref() == Some(&id)) {
@@ -533,7 +536,7 @@ pub fn thread_main(system: bool, all_outputs: bool, mic: Option<MicParams>, star
         std::thread::sleep(Duration::from_millis(10));
         if system && all_outputs && last_sync.elapsed() > Duration::from_secs(3) {
             last_sync = Instant::now();
-            unsafe { sync_extra_outputs(&mut sources) };
+            unsafe { sync_extra_outputs(&mut sources, mic.as_ref()) };
         }
         for s in sources.iter_mut() {
             s.maintain();

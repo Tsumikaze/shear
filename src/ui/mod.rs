@@ -937,7 +937,7 @@ impl App {
                 });
                 if self.cfg.system_audio {
                     divider(ui);
-                    setting_row(ui, "All outputs", "Also records apps playing to other speakers or headphones than the default", |ui| {
+                    setting_row(ui, "All outputs", "Also records other speakers and headphones (not the outputs of your mic's audio interface)", |ui| {
                         changed |= toggle(ui, &mut self.cfg.all_outputs).changed();
                     });
                 }
