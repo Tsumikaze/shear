@@ -8,7 +8,7 @@ Per-version details are in [CHANGELOG.md](../CHANGELOG.md). Downloads are on the
 
 | | |
 | --- | --- |
-| Latest release | **v0.11.2** (2026-12-08) |
+| Latest release | **v0.11.3** (2026-12-16) |
 | Builds | Every push is built and tested on Windows by GitHub Actions ([build](https://github.com/Tsumikaze/shear/actions/workflows/build.yml)); a new version number publishes a release automatically |
 | Tested on real Windows | **In review.** The main features are confirmed working with v0.3.2 on the developer's PC (i7-12700K, RX 9070 XT, Windows 10); the less critical checks are still open in [#1](https://github.com/Tsumikaze/shear/issues/1) |
 
@@ -37,6 +37,9 @@ tracked in [#1](https://github.com/Tsumikaze/shear/issues/1), which stays open u
 the owner has gone through them.
 
 ## Done
+
+### v0.11.3
+- [x] All outputs skips the mic's audio interface outputs (no one-sided voice copy)
 
 ### v0.11.2
 - [x] "Export for Twitter" naming; "HEVC · no preview" tiles for old HEVC clips

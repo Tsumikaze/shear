@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.3
+
+- **Your voice no longer comes from the left** when your mic is on an audio interface.
+  *All outputs* also recorded the interface's own outputs, which carry your mic played
+  back ("Listen to this device" or monitoring). That added a second, left-only copy of
+  your voice to the game sound. Shear now skips the outputs of the device your mic is on.
+
 ## 0.11.2
 
 - "Export for X / Twitter" is now called **Export for Twitter**, and the file it saves
